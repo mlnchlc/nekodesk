@@ -1,0 +1,234 @@
+// Runs before neko's scripts, like clipboard.js. It finds neko's websocket and peer connection as
+// they are created, without changing how they work or reading what they carry, in order to:
+//  - stop the video, never the audio, while the window is out of sight
+//  - show stream statistics
+//  - reload the page when neko has given up reconnecting
+// The app turns the first two on with __nekodesk.set(); until then they do nothing.
+;(() => {
+  const PAUSE_AFTER = 10_000
+  const LOST_AFTER = 90_000
+  const RELOAD_MIN = 30_000
+  const RELOAD_MAX = 300_000
+  const RELOAD_KEY = 'nekodesk_reload'
+
+  const settings = { pause: false, stats: false }
+  let socket = null
+  let peer = null
+
+  // the constructors stay themselves (instanceof, constants, subclasses); we only see new instances
+  const watch = (name, seen) => {
+    const Native = window[name]
+    if (!Native) return
+    const proxy = new Proxy(Native, {
+      construct(target, args, newTarget) {
+        const made = Reflect.construct(target, args, newTarget === proxy ? target : newTarget)
+        try {
+          seen(made, args)
+        } catch {}
+        return made
+      },
+    })
+    window[name] = proxy
+  }
+
+  const isOpen = () => socket?.readyState === 1
+  const isNeko = (url) => {
+    const u = new URL(url, location.href)
+    return u.host === location.host && u.pathname.endsWith('/api/ws')
+  }
+
+  watch('WebSocket', (ws, [url]) => {
+    if (!isNeko(url)) return
+    socket = ws
+    ended = false
+    // neko closes with 1000 only on purpose: disconnect, log out, kicked
+    const close = ws.close
+    ws.close = function (code) {
+      if (code === 1000 && socket === ws) ended = true
+      return close.apply(ws, arguments)
+    }
+    ws.addEventListener('open', () => {
+      if (socket !== ws) return
+      lived = true
+      lostAt = 0
+      updatePause()
+    })
+    ws.addEventListener('close', () => {
+      if (socket === ws && !ended) lostAt ||= Date.now()
+    })
+  })
+
+  watch('RTCPeerConnection', (pc) => {
+    pc.addEventListener('track', (e) => {
+      if (e.track.kind === 'video') peer = pc
+    })
+    pc.addEventListener('connectionstatechange', () => {
+      if (pc.connectionState !== 'connected') return
+      // the server starts every new peer with the video on
+      paused = false
+      updatePause()
+    })
+  })
+
+  // ---- video pause
+
+  let paused = false // as far as the server knows
+  let pauseTimer = 0
+  let resumeTimers = []
+
+  const inPip = () =>
+    !!document.pictureInPictureElement ||
+    [...document.querySelectorAll('video')].some((v) => v.webkitPresentationMode === 'picture-in-picture')
+
+  const sendVideo = (disabled) => {
+    if (!isOpen()) return false
+    socket.send(JSON.stringify({ event: 'signal/video', payload: { disabled } }))
+    return true
+  }
+
+  function updatePause() {
+    const hide = settings.pause && document.hidden && !inPip()
+    if (hide) {
+      resumeTimers.forEach(clearTimeout)
+      resumeTimers = []
+      if (paused || pauseTimer) return
+      pauseTimer = setTimeout(() => {
+        pauseTimer = 0
+        if (settings.pause && document.hidden && !inPip()) paused = sendVideo(true)
+      }, PAUSE_AFTER)
+      return
+    }
+    clearTimeout(pauseTimer)
+    pauseTimer = 0
+    // with no open socket it stays paused, and the next socket or peer gets here again
+    if (!paused || !sendVideo(false)) return
+    paused = false
+    // said again in case the first was lost with a dying socket; the server ignores repeats
+    resumeTimers = [1000, 3000].map((ms) => setTimeout(() => sendVideo(false), ms))
+  }
+
+  document.addEventListener('visibilitychange', updatePause)
+  for (const ev of ['enterpictureinpicture', 'leavepictureinpicture', 'webkitpresentationmodechanged'])
+    document.addEventListener(ev, updatePause, true)
+
+  // ---- recovery
+
+  let lived = false // this page has been connected
+  let ended = false // the connection was closed on purpose
+  let lostAt = 0
+  let checking = false
+
+  const lastReload = () => {
+    try {
+      return JSON.parse(sessionStorage.getItem(RELOAD_KEY)) ?? {}
+    } catch {
+      return {}
+    }
+  }
+
+  async function recover() {
+    const lost = () => lived && !ended && lostAt && !isOpen() && Date.now() - lostAt >= LOST_AFTER
+    if (checking || !lost()) return
+    const { at = 0, wait = 0 } = lastReload()
+    const since = Date.now() - at
+    if (since < wait) return
+    checking = true
+    try {
+      // not while the server is down: the reload would end on an error page
+      const res = await fetch(location.href, { cache: 'no-store', signal: AbortSignal.timeout(5000) })
+      if (!res.ok || !lost()) return
+      const next = since > 2 * RELOAD_MAX ? RELOAD_MIN : Math.min(Math.max(wait * 2, RELOAD_MIN), RELOAD_MAX)
+      sessionStorage.setItem(RELOAD_KEY, JSON.stringify({ at: Date.now(), wait: next }))
+      location.reload()
+    } catch {
+    } finally {
+      checking = false
+    }
+  }
+
+  setInterval(recover, 15_000)
+  window.addEventListener('online', recover)
+  document.addEventListener('visibilitychange', () => document.hidden || recover())
+
+  // ---- statistics
+
+  let box = null
+  let statsTimer = 0
+  let before = null
+
+  async function readStats() {
+    if (!peer || peer.connectionState === 'closed') return 'No stream'
+    const all = new Map()
+    ;(await peer.getStats()).forEach((s) => all.set(s.id, s))
+    const list = [...all.values()]
+    const v = list.find((s) => s.type === 'inbound-rtp' && s.kind === 'video')
+    if (!v) return 'No video'
+    const pair = list.find((s) => s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded')
+    const b = before?.id === v.id ? before : null
+    before = v
+
+    const num = (x, unit, digits = 0) => (Number.isFinite(x) ? x.toFixed(digits) + unit : '–')
+    const per = (a, n) => (b && v[n] > b[n] ? ((v[a] - b[a]) / (v[n] - b[n])) * 1000 : NaN)
+    const secs = b ? (v.timestamp - b.timestamp) / 1000 : NaN
+    const decoder = v.decoderImplementation ?? (v.powerEfficientDecoder === true ? 'hardware' : undefined)
+    return [
+      ['Codec', all.get(v.codecId)?.mimeType?.replace('video/', '') ?? '–'],
+      ['Decoder', decoder ?? '–'],
+      ['Size', v.frameWidth ? `${v.frameWidth}×${v.frameHeight}` : '–'],
+      ['Frames/s', num(b ? (v.framesDecoded - b.framesDecoded) / secs : NaN, '')],
+      ['Bitrate', num(b ? ((v.bytesReceived - b.bytesReceived) * 8) / secs / 1e6 : NaN, ' Mbit/s', 1)],
+      ['Round trip', num(pair?.currentRoundTripTime * 1000, ' ms')],
+      ['Jitter buffer', num(per('jitterBufferDelay', 'jitterBufferEmittedCount'), ' ms')],
+      ['Decode', num(per('totalDecodeTime', 'framesDecoded'), ' ms', 1)],
+      ['Dropped', num(v.framesDropped, '')],
+      ['Freezes', num(v.freezeCount, '')],
+      ['Lost packets', num(v.packetsLost, '')],
+    ]
+      .map(([k, x]) => k.padEnd(14) + x)
+      .join('\n')
+  }
+
+  async function drawStats() {
+    const text = await readStats().catch(() => 'Statistics unavailable')
+    if (!box) return
+    box.textContent = text
+    // only what is inside the fullscreen element shows in fullscreen
+    const parent = document.fullscreenElement ?? document.body
+    if (parent && box.parentNode !== parent) parent.append(box)
+  }
+
+  function updateStats() {
+    clearInterval(statsTimer)
+    box?.remove()
+    box = before = null
+    if (!settings.stats) return
+    box = document.createElement('pre')
+    Object.assign(box.style, {
+      position: 'fixed',
+      top: '8px',
+      left: '8px',
+      zIndex: '2147483647',
+      margin: '0',
+      padding: '8px 10px',
+      borderRadius: '6px',
+      background: 'rgba(0, 0, 0, 0.75)',
+      color: '#fff',
+      font: '12px/1.45 ui-monospace, Menlo, monospace',
+      pointerEvents: 'none',
+    })
+    statsTimer = setInterval(drawStats, 1000)
+    drawStats()
+  }
+
+  Object.defineProperty(window, '__nekodesk', {
+    value: Object.freeze({
+      set({ pause, stats }) {
+        settings.pause = !!pause
+        updatePause()
+        if (settings.stats === !!stats) return
+        settings.stats = !!stats
+        updateStats()
+      },
+    }),
+  })
+})()

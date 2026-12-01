@@ -21,10 +21,14 @@ async function connect(url, force = false) {
     await invoke('connect', { url, force })
   } catch (e) {
     if (e?.kind !== 'unreachable') return setup(e?.message ?? String(e))
-    $('host').textContent = e.host
-    show('unreachable')
-    $('retry').focus()
+    unreachable(e.host)
   }
+}
+
+function unreachable(host) {
+  $('host').textContent = host
+  show('unreachable')
+  $('retry').focus()
 }
 
 $('setup').addEventListener('submit', (e) => {
@@ -48,5 +52,7 @@ $('forget').addEventListener('click', async () => {
 const saved = await invoke('get_server')
 $('forget').hidden = !saved
 target = saved ?? ''
-if (saved && !new URLSearchParams(location.search).has('change')) connect(saved)
-else setup()
+const query = new URLSearchParams(location.search)
+if (!saved || query.has('change')) setup()
+else if (query.has('unreachable')) unreachable(new URL(saved).hostname)
+else connect(saved)

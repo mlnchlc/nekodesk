@@ -1,21 +1,36 @@
 mod clipboard;
 mod server;
 
-use std::{collections::HashSet, path::PathBuf, sync::Mutex, time::Duration};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    thread,
+    time::Duration,
+};
 
 use serde::Serialize;
 use tauri::{
     ipc::CapabilityBuilder,
-    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
-    webview::{DownloadEvent, NewWindowResponse, PermissionKind, PermissionResponse},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
+    webview::{
+        Color, DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse,
+    },
     AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_window_state::StateFlags;
 use url::Url;
 
 const WINDOW: &str = "main";
 const LOCAL_PAGE: &str = "tauri://localhost/index.html";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const STREAM_SCRIPT: &str = include_str!("stream.js");
+/// Shown until a page has drawn itself, so that the window does not flash white.
+const BACKGROUND: Color = Color(31, 32, 35, 255);
 
 #[derive(Default)]
 pub(crate) struct AppState {
@@ -23,6 +38,11 @@ pub(crate) struct AppState {
     server: Mutex<Option<Url>>,
     /// Origins that already have a capability; it lasts until the app quits.
     granted: Mutex<HashSet<String>>,
+    /// Some web page has loaded: the server's, or one it sent us to.
+    arrived: AtomicBool,
+    pause_when_hidden: AtomicBool,
+    /// Off at every start.
+    show_stats: AtomicBool,
 }
 
 impl AppState {
@@ -58,7 +78,7 @@ fn config_path(app: &AppHandle) -> tauri::Result<PathBuf> {
 #[tauri::command]
 fn get_server(app: AppHandle) -> Option<String> {
     let path = config_path(&app).ok()?;
-    server::load(&path).map(|url| url.to_string())
+    server::load(&path).url().map(|url| url.to_string())
 }
 
 /// Saves the server and opens it in the window. `force` skips the reachability check.
@@ -77,7 +97,9 @@ fn connect(
         });
     }
     let path = config_path(&app).map_err(ConnectError::failed)?;
-    server::save(&path, &url).map_err(ConnectError::failed)?;
+    let mut config = server::load(&path);
+    config.server = Some(url.to_string());
+    server::save(&path, &config).map_err(ConnectError::failed)?;
     grant_clipboard(&app, &state, &url).map_err(ConnectError::failed)?;
     *state.server.lock().unwrap() = Some(url.clone());
     window.navigate(url).map_err(ConnectError::failed)
@@ -87,7 +109,9 @@ fn connect(
 fn forget_server(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     *state.server.lock().unwrap() = None;
     let path = config_path(&app).map_err(|e| e.to_string())?;
-    server::forget(&path).map_err(|e| e.to_string())
+    let mut config = server::load(&path);
+    config.server = None;
+    server::save(&path, &config).map_err(|e| e.to_string())
 }
 
 /// Lets pages on the server's origin call the clipboard commands, and nothing else.
@@ -123,14 +147,81 @@ fn may_navigate(app: &AppHandle, url: &Url) -> bool {
     }
 }
 
-fn build_window(app: &AppHandle) -> tauri::Result<()> {
+/// Tells stream.js what is turned on.
+fn apply_settings(window: &WebviewWindow) {
+    let state = window.state::<AppState>();
+    if !window.url().is_ok_and(|page| state.is_server(&page)) {
+        return;
+    }
+    let _ = window.eval(format!(
+        "window.__nekodesk?.set({{ pause: {}, stats: {} }})",
+        state.pause_when_hidden.load(Ordering::Relaxed),
+        state.show_stats.load(Ordering::Relaxed),
+    ));
+}
+
+/// Opens the saved server straight away. If it turns out not to answer before any page has
+/// loaded, the window goes to the local page instead.
+fn start(app: &AppHandle) -> tauri::Result<()> {
+    let state = app.state::<AppState>();
+    let config = config_path(app).map(|p| server::load(&p)).unwrap_or_default();
+    state
+        .pause_when_hidden
+        .store(config.pause_when_hidden, Ordering::Relaxed);
+    app.state::<MenuItems>()
+        .pause
+        .set_checked(config.pause_when_hidden)?;
+
+    let Some(url) = config.url() else {
+        return build_window(app, WebviewUrl::App("index.html".into()));
+    };
+    grant_clipboard(app, &state, &url)?;
+    *state.server.lock().unwrap() = Some(url.clone());
+    build_window(app, WebviewUrl::External(url.clone()))?;
+
+    let app = app.clone();
+    thread::spawn(move || {
+        if server::reachable(&url, CONNECT_TIMEOUT) {
+            return;
+        }
+        // on the main thread, like page loads, so that the two cannot cross
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !handle.state::<AppState>().arrived.load(Ordering::Relaxed) {
+                open_local(&handle, "?unreachable");
+            }
+        });
+    });
+    Ok(())
+}
+
+/// `query` selects what the local page shows. It is not a fragment, because the page has to load
+/// even when it is already open.
+fn open_local(app: &AppHandle, query: &str) {
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        let page = format!("{LOCAL_PAGE}{query}");
+        let _ = window.navigate(page.parse().expect("valid local page URL"));
+    }
+}
+
+fn build_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<()> {
     let nav = app.clone();
     let opener = app.clone();
-    WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("index.html".into()))
+    WebviewWindowBuilder::new(app, WINDOW, url)
         .title("nekodesk")
         .inner_size(1280.0, 800.0)
         .min_inner_size(480.0, 320.0)
+        .background_color(BACKGROUND)
         .initialization_script(clipboard::SCRIPT)
+        .initialization_script(STREAM_SCRIPT)
+        .on_page_load(|window, page| match page.event() {
+            PageLoadEvent::Started if matches!(page.url().scheme(), "http" | "https") => {
+                let state = window.state::<AppState>();
+                state.arrived.store(true, Ordering::Relaxed);
+            }
+            PageLoadEvent::Finished => apply_settings(&window),
+            _ => {}
+        })
         // neko takes dropped files itself
         .disable_drag_drop_handler()
         .on_navigation(move |url| may_navigate(&nav, url))
@@ -180,6 +271,11 @@ fn free_path(dir: PathBuf, name: PathBuf) -> PathBuf {
     path
 }
 
+struct MenuItems {
+    pause: CheckMenuItem<tauri::Wry>,
+    stats: CheckMenuItem<tauri::Wry>,
+}
+
 /// The default menu minus Close Window, so that Cmd+W can reach the remote desktop.
 fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let sep = || PredefinedMenuItem::separator(app);
@@ -187,6 +283,13 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         MenuItem::with_id(app, "change-server", "Change Server…", true, Some("CmdOrCtrl+,"))?;
     // no shortcut: Cmd+R belongs to the remote desktop
     let reload = MenuItem::with_id(app, "reload", "Reload", true, None::<&str>)?;
+    let check = |id, text, on| CheckMenuItem::with_id(app, id, text, true, on, None::<&str>);
+    let pause = check("pause", "Pause Video When Hidden", true)?;
+    let stats = check("stats", "Stream Statistics", false)?;
+    app.manage(MenuItems {
+        pause: pause.clone(),
+        stats: stats.clone(),
+    });
     Menu::with_items(
         app,
         &[
@@ -223,7 +326,13 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
                 app,
                 "View",
                 true,
-                &[&reload, &PredefinedMenuItem::fullscreen(app, None)?],
+                &[
+                    &reload,
+                    &PredefinedMenuItem::fullscreen(app, None)?,
+                    &sep()?,
+                    &pause,
+                    &stats,
+                ],
             )?,
         ],
     )
@@ -233,21 +342,45 @@ fn on_menu(app: &AppHandle, id: &str) {
     let Some(window) = app.get_webview_window(WINDOW) else {
         return;
     };
-    let _ = match id {
-        "change-server" => {
-            // a query, not a fragment: it has to load the page even when already on it
-            let page = format!("{LOCAL_PAGE}?change");
-            window.navigate(page.parse().expect("valid local page URL"))
+    let state = app.state::<AppState>();
+    let items = app.state::<MenuItems>();
+    match id {
+        "change-server" => open_local(app, "?change"),
+        // with nothing loaded yet there is nothing to reload; the local page connects again
+        "reload" if !state.arrived.load(Ordering::Relaxed) => open_local(app, ""),
+        "reload" => {
+            let _ = window.reload();
         }
-        "reload" => window.reload(),
-        _ => Ok(()),
-    };
+        "pause" => {
+            let on = items.pause.is_checked().unwrap_or(true);
+            state.pause_when_hidden.store(on, Ordering::Relaxed);
+            if let Ok(path) = config_path(app) {
+                let mut config = server::load(&path);
+                config.pause_when_hidden = on;
+                if let Err(e) = server::save(&path, &config) {
+                    eprintln!("could not save the settings: {e}");
+                }
+            }
+            apply_settings(&window);
+        }
+        "stats" => {
+            let on = items.stats.is_checked().unwrap_or(false);
+            state.show_stats.store(on, Ordering::Relaxed);
+            apply_settings(&window);
+        }
+        _ => {}
+    }
 }
 
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED)
+                .build(),
+        )
         .manage(AppState::default())
         .menu(build_menu)
         .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
@@ -258,7 +391,7 @@ pub fn run() {
             clipboard::clipboard_read,
             clipboard::clipboard_write,
         ])
-        .setup(|app| Ok(build_window(app.handle())?))
+        .setup(|app| Ok(start(app.handle())?))
         .run(tauri::generate_context!())
         .expect("error while running nekodesk");
 }
