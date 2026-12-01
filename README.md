@@ -13,9 +13,12 @@ is bundled.
 
 ## Features
 
-- **Remembers your server** and connects on launch; neko keeps your login.
+- **Remembers your server** and its window size and position, and opens straight into it; neko keeps your login.
 - **Clipboard sync** in both directions, including on plain-http servers.
 - **Tells you when the server is down**, with retry, instead of a blank window.
+- **Reconnects after sleep or a long network drop**, when neko itself has stopped trying.
+- **Pauses the video, not the audio, while out of sight**, to save power.
+- **Stream statistics**, to see where a delay comes from.
 - **Leaves Cmd+W and Cmd+R to the remote desktop**, with no menu shortcuts on them.
 - **Fullscreen, microphone and file downloads** through neko's own interface.
 
@@ -65,10 +68,25 @@ The app is signed ad hoc and not notarised, so on a Mac other than the one that 
 |---|---|
 | Switch or forget the server | **Change Server…** (Cmd+,) |
 | Reload the page | **View → Reload** |
+| Keep the video running while out of sight | Untick **View → Pause Video When Hidden** |
+| See codec, frame rate and delays | **View → Stream Statistics** |
 | Use plain http | Type `http://` in the address; otherwise `https://` is assumed |
 | Log in automatically | Add `?usr=NAME&pwd=PASSWORD` to the address (see [Security](#security)) |
 
 Downloads go to your Downloads folder. Links that open a new window use your default browser.
+
+## If the stream feels slow
+
+Turn on **View → Stream Statistics** and use the remote desktop for a minute.
+
+| You see | Likely cause | Try |
+|---|---|---|
+| High **Round trip** | Distance or network | Wired network, or a server closer to you |
+| Rising **Lost packets** or **Freezes**, high **Jitter buffer** | Unstable network | Wired network, or a lower bitrate on the server |
+| High **Decode**, or rising **Dropped** | The Mac is slow to decode this codec | H264, which Macs usually decode in hardware: `NEKO_CAPTURE_VIDEO_CODEC=h264` on the server |
+| Low **Frames/s** with the rest fine | The server's CPU or capture settings | Lower the resolution or frame rate on the server |
+
+A dash means macOS does not report that value.
 
 ## Security
 
@@ -92,6 +110,9 @@ issue.
 - The microphone needs https. A self-signed certificate must be trusted in Keychain first.
 - Clipboard sync needs the exact address you entered. It stops after a redirect to another one (such as http to
   https), and doesn't work with a bare IPv6 address.
+- The video pause needs a neko v3 server. Others keep streaming.
+- Reconnecting reloads the page, which leaves fullscreen. If you press Disconnect in the moments when neko is itself
+  between retries, nekodesk may reconnect anyway.
 - macOS only.
 
 ## Development
@@ -107,6 +128,7 @@ cd src-tauri && cargo test
 | `src-tauri/src/lib.rs` | Window, menu, navigation and permissions |
 | `src-tauri/src/server.rs` | Address handling, reachability check, saved config |
 | `src-tauri/src/clipboard.rs`, `clipboard.js` | Clipboard bridge |
+| `src-tauri/src/stream.js` | Video pause, statistics and reconnecting, injected into neko's page |
 
 ## License
 
