@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>nekodesk</title>
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="main.js"></script>
+  </head>
+  <body>
+    <p id="connecting" role="status" hidden>Connecting…</p>
+
+    <form id="setup" hidden>
+      <h1>Connect to neko</h1>
+      <label for="url">Server address</label>
+      <input id="url" type="text" placeholder="https://neko.example.com" autocomplete="off"
+        autocapitalize="off" autocorrect="off" spellcheck="false" />
+      <p id="error" role="alert" hidden></p>
+      <div class="actions">
+        <button type="submit" class="primary">Connect</button>
+        <button type="button" id="forget" hidden>Forget this server</button>
+      </div>
+    </form>
+
+    <section id="unreachable" hidden>
+      <h1>Can't reach <span id="host"></span></h1>
+      <p>The server didn't answer. It may be off, or this Mac may be offline.</p>
+      <div class="actions">
+        <button type="button" class="primary" id="retry">Retry</button>
+        <button type="button" id="force">Open anyway</button>
+        <button type="button" id="change">Change server</button>
+      </div>
+    </section>
+  </body>
+</html>
