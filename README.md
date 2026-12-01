@@ -108,6 +108,10 @@ cd src-tauri && cargo test
 | `src-tauri/src/server.rs` | Address handling, reachability check, saved config |
 | `src-tauri/src/clipboard.rs`, `clipboard.js` | Clipboard bridge |
 
+## License
+
+[MIT](LICENSE)
+
 ---
 
 nekodesk is an unofficial client and is not affiliated with the neko project.

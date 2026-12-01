@@ -3,6 +3,7 @@ name = "nekodesk"
 version = "0.1.0"
 description = "A small macOS client for neko servers"
 edition = "2021"
+license = "MIT"
 publish = false
 
 [lib]
