@@ -7,7 +7,7 @@ use serde::Serialize;
 use tauri::{
     ipc::CapabilityBuilder,
     menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
-    webview::{DownloadEvent, NewWindowResponse},
+    webview::{DownloadEvent, NewWindowResponse, PermissionKind, PermissionResponse},
     AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_opener::OpenerExt;
@@ -23,6 +23,16 @@ pub(crate) struct AppState {
     server: Mutex<Option<Url>>,
     /// Origins that already have a capability; it lasts until the app quits.
     granted: Mutex<HashSet<String>>,
+}
+
+impl AppState {
+    /// Whether a page is on the current server's origin.
+    fn is_server(&self, page: &Url) -> bool {
+        let current = self.server.lock().unwrap();
+        current
+            .as_ref()
+            .is_some_and(|s| server::origin(s) == server::origin(page))
+    }
 }
 
 #[derive(Serialize)]
@@ -108,13 +118,7 @@ fn grant_clipboard(app: &AppHandle, state: &AppState, url: &Url) -> tauri::Resul
 fn may_navigate(app: &AppHandle, url: &Url) -> bool {
     match url.scheme() {
         "tauri" | "https" | "about" | "blob" => true,
-        "http" => {
-            let state = app.state::<AppState>();
-            let current = state.server.lock().unwrap();
-            current
-                .as_ref()
-                .is_some_and(|s| server::origin(s) == server::origin(url))
-        }
+        "http" => app.state::<AppState>().is_server(url),
         _ => false,
     }
 }
@@ -135,6 +139,16 @@ fn build_window(app: &AppHandle) -> tauri::Result<()> {
                 let _ = opener.opener().open_url(url.as_str(), None::<&str>);
             }
             NewWindowResponse::Deny
+        })
+        // without a handler, wry grants camera and microphone to any page without asking
+        .on_permission_request(|webview, kind| {
+            let on_server = webview
+                .url()
+                .is_ok_and(|page| webview.state::<AppState>().is_server(&page));
+            match kind {
+                PermissionKind::Microphone if on_server => PermissionResponse::Default, // asks
+                _ => PermissionResponse::Deny,
+            }
         })
         .on_download(|webview, event| {
             if let DownloadEvent::Requested { destination, .. } = event {

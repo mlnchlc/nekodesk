@@ -1,56 +1,113 @@
-# nekodesk
+<p align="center"><img src="src-tauri/icons/128x128@2x.png" width="128" alt="nekodesk icon"></p>
 
-A small macOS app for [neko](https://github.com/m1k1o/neko). Enter your server's address once; after that the app
-opens straight into it. It uses the system WebView (Tauri), so no browser is bundled.
+<h1 align="center">nekodesk</h1>
 
-## Build (on a Mac, macOS 12.3 or later)
+<p align="center">A small macOS app for <a href="https://github.com/m1k1o/neko">neko</a>, the self-hosted virtual browser.</p>
 
-With [Homebrew](https://brew.sh), which already requires Apple's Command Line Tools:
+Enter your server's address once. After that, nekodesk opens straight into it, in its own window, with no browser tab
+to find or URL to type. It uses the WebView built into macOS (through [Tauri](https://tauri.app)), so no browser
+is bundled.
+
+> **Status:** early. It is type-checked for Apple Silicon and partly unit tested, but not yet widely used on real Macs.
+> Please [open an issue](https://github.com/mlnchlc/nekodesk/issues) if something breaks.
+
+## Features
+
+- **Remembers your server** and connects on launch; neko keeps your login.
+- **Clipboard sync** in both directions, including on plain-http servers.
+- **Tells you when the server is down**, with retry, instead of a blank window.
+- **Leaves Cmd+W and Cmd+R to the remote desktop**, with no menu shortcuts on them.
+- **Fullscreen, microphone and file downloads** through neko's own interface.
+
+nekodesk loads the interface your server already provides, so it matches your neko version.
+
+## Requirements
+
+- macOS 12.3 or later
+- A running neko server ([how to set one up](https://neko.m1k1o.net))
+
+## Build and install
+
+There are no prebuilt downloads yet. With [Homebrew](https://brew.sh):
 
 ```sh
 brew install rust
 echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.zshrc   # so cargo finds the tauri command
 source ~/.zshrc
 cargo install tauri-cli --version '^2' --locked
-```
 
-Without Homebrew, or on an Intel Mac or macOS older than Sequoia (Homebrew lists no prebuilt Rust for those), use
-rustup. Don't install both, as they can conflict on `PATH`.
-
-```sh
-xcode-select --install
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-cargo install tauri-cli --version '^2' --locked
-```
-
-Then build from a clone of this repository and install the app:
-
-```sh
+git clone https://github.com/mlnchlc/nekodesk.git
+cd nekodesk
 cargo tauri build
 cp -R src-tauri/target/release/bundle/macos/nekodesk.app /Applications/
 ```
 
-The app and dmg are in `src-tauri/target/release/bundle/`. It is signed ad hoc, not notarised: on another Mac,
-Gatekeeper will ask before opening it.
+<details>
+<summary>Without Homebrew, on an Intel Mac, or on macOS older than Sequoia</summary>
 
-For development use `cargo tauri dev --no-dev-server`. The app expects its own page at `tauri://localhost`, which the
-CLI's dev server would replace. Run the tests with `cargo test` in `src-tauri`.
+Homebrew lists no prebuilt Rust for Intel Macs or older macOS versions. Use rustup in place of the first three
+commands above, and don't install both, as they can conflict on `PATH`:
 
-## Use
+```sh
+xcode-select --install
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
 
-- **Change Server…** (Cmd+,) switches or forgets the server. An address without a scheme gets `https://`.
-- The login is kept by neko itself. `?usr=…&pwd=…` in the address logs in automatically, but the password is then
-  stored in plain text in `~/Library/Application Support/io.github.nekodesk.client/config.json`.
-- Downloads go to the Downloads folder; links to new windows open in your default browser.
+Then open a new terminal and continue from `cargo install tauri-cli`.
 
-## Limits
+</details>
+
+The app is signed ad hoc and not notarised, so on a Mac other than the one that built it, Gatekeeper will object.
+
+## Using it
+
+| To | Do this |
+|---|---|
+| Switch or forget the server | **Change Server…** (Cmd+,) |
+| Reload the page | **View → Reload** |
+| Use plain http | Type `http://` in the address; otherwise `https://` is assumed |
+| Log in automatically | Add `?usr=NAME&pwd=PASSWORD` to the address (see [Security](#security)) |
+
+Downloads go to your Downloads folder. Links that open a new window use your default browser.
+
+## Security
+
+Only connect to servers you trust. A neko page in nekodesk gets a little more access than a normal browser tab:
+
+- **Clipboard:** your server can read the Mac's clipboard while the window is focused, and write to it at any time.
+  Other sites, and servers you have switched away from, can't use it.
+- **Microphone:** only your server can ask for it, and you are prompted. The camera is always refused.
+- **Plain http is not encrypted.** Someone on the same network could alter the page and reach your clipboard, so prefer
+  https outside networks you trust.
+- **There is no address bar.** If your server sends you to a login page, you can't see its address.
+- **Passwords in the address** are stored unencrypted in
+  `~/Library/Application Support/io.github.nekodesk.client/config.json`, readable only by your user.
+
+To report a vulnerability, please use GitHub's private reporting (the repository's **Security** tab) rather than a public
+issue.
+
+## Known limits
 
 - System shortcuts such as Cmd+Tab, Cmd+Space and Cmd+Q stay on the Mac.
 - The microphone needs https. A self-signed certificate must be trusted in Keychain first.
-- Clipboard sync works only on the exact address you entered: not after a redirect to another one (such as http to
-  https), and not with a bare IPv6 address.
+- Clipboard sync needs the exact address you entered. It stops after a redirect to another one (such as http to
+  https), and doesn't work with a bare IPv6 address.
+- macOS only.
 
-## Clipboard access
+## Development
 
-While the window is focused, the server you connect to can read your Mac's clipboard, and it can write to it at any
-time. Pages from other origins, and servers you have switched away from, cannot.
+```sh
+cargo tauri dev --no-dev-server   # the app expects its page at tauri://localhost
+cd src-tauri && cargo test
+```
+
+| Path | What it is |
+|---|---|
+| `src/` | Connect page (plain HTML, CSS and JavaScript, no build step) |
+| `src-tauri/src/lib.rs` | Window, menu, navigation and permissions |
+| `src-tauri/src/server.rs` | Address handling, reachability check, saved config |
+| `src-tauri/src/clipboard.rs`, `clipboard.js` | Clipboard bridge |
+
+---
+
+nekodesk is an unofficial client and is not affiliated with the neko project.

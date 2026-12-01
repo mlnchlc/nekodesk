@@ -5,7 +5,7 @@
 use tauri::{AppHandle, State, WebviewWindow};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
-use crate::{server, AppState};
+use crate::AppState;
 
 pub const SCRIPT: &str = include_str!("clipboard.js");
 
@@ -13,9 +13,10 @@ pub const SCRIPT: &str = include_str!("clipboard.js");
 /// current server may use the clipboard.
 fn check_origin(window: &WebviewWindow, state: &AppState) -> Result<(), String> {
     let page = window.url().map_err(|e| e.to_string())?;
-    match &*state.server.lock().unwrap() {
-        Some(current) if server::origin(current) == server::origin(&page) => Ok(()),
-        _ => Err("this page may not use the clipboard".into()),
+    if state.is_server(&page) {
+        Ok(())
+    } else {
+        Err("this page may not use the clipboard".into())
     }
 }
 

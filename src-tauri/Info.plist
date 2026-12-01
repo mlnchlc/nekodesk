@@ -9,6 +9,9 @@
     <key>NSAllowsLocalNetworking</key>
     <true/>
   </dict>
+  <!-- marks downloads as coming from the internet, so Gatekeeper checks them -->
+  <key>LSFileQuarantineEnabled</key>
+  <true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>Sends your microphone to the neko room when you turn it on.</string>
   <key>NSLocalNetworkUsageDescription</key>
