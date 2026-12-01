@@ -5,11 +5,29 @@ opens straight into it. It uses the system WebView (Tauri), so no browser is bun
 
 ## Build (on a Mac, macOS 12.3 or later)
 
+With [Homebrew](https://brew.sh), which already requires Apple's Command Line Tools:
+
+```sh
+brew install rust
+echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.zshrc   # so cargo finds the tauri command
+source ~/.zshrc
+cargo install tauri-cli --version '^2' --locked
+```
+
+Without Homebrew, or on an Intel Mac or macOS older than Sequoia (Homebrew lists no prebuilt Rust for those), use
+rustup. Don't install both, as they can conflict on `PATH`.
+
 ```sh
 xcode-select --install
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 cargo install tauri-cli --version '^2' --locked
+```
+
+Then build from a clone of this repository and install the app:
+
+```sh
 cargo tauri build
+cp -R src-tauri/target/release/bundle/macos/nekodesk.app /Applications/
 ```
 
 The app and dmg are in `src-tauri/target/release/bundle/`. It is signed ad hoc, not notarised: on another Mac,
