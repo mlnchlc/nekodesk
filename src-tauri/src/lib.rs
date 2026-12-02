@@ -1,5 +1,6 @@
 mod clipboard;
 mod keychain;
+mod screen;
 mod server;
 
 use std::{
@@ -52,6 +53,8 @@ pub(crate) struct AppState {
     /// Off at every start.
     show_stats: AtomicBool,
     quitting: AtomicBool,
+    /// What the server's page last said about its screen; reset by every page load.
+    screen: Mutex<screen::Screen>,
 }
 
 impl AppState {
@@ -282,9 +285,28 @@ fn saved_login(window: WebviewWindow, state: State<'_, AppState>) -> Result<Opti
     }))
 }
 
-/// Lets pages on the server's origin call the clipboard commands and get the saved login, and
-/// nothing else.
-fn grant_clipboard(app: &AppHandle, state: &AppState, url: &Url) -> tauri::Result<()> {
+/// Neko's page reports the remote screen sizes for the Resolution menu.
+#[tauri::command]
+fn screen_changed(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    report: screen::Report,
+) -> Result<(), String> {
+    clipboard::check_origin(&window, &state)?;
+    let screen = screen::choose(report);
+    let mut last = state.screen.lock().unwrap();
+    if *last != screen {
+        *last = screen;
+        drop(last);
+        refresh_resolution_menu(&app);
+    }
+    Ok(())
+}
+
+/// Lets pages on the server's origin use the clipboard, get the saved login and report the screen
+/// size, and nothing else.
+fn grant_server_commands(app: &AppHandle, state: &AppState, url: &Url) -> tauri::Result<()> {
     // Tauri's URL patterns cannot express IPv6 addresses: connect without the clipboard bridge
     if matches!(url.host(), Some(url::Host::Ipv6(_))) {
         return Ok(());
@@ -301,7 +323,8 @@ fn grant_clipboard(app: &AppHandle, state: &AppState, url: &Url) -> tauri::Resul
             .window(WINDOW)
             .permission("allow-clipboard-read")
             .permission("allow-clipboard-write")
-            .permission("allow-saved-login"),
+            .permission("allow-saved-login")
+            .permission("allow-screen-changed"),
     )?;
     granted.insert(origin);
     Ok(())
@@ -337,7 +360,7 @@ fn open_server(app: &AppHandle, server: &Server, check: bool) -> tauri::Result<(
         return Ok(());
     };
     let state = app.state::<AppState>();
-    grant_clipboard(app, &state, &address)?;
+    grant_server_commands(app, &state, &address)?;
     *state.server.lock().unwrap() = Some(address.clone());
     state.arrived.store(false, Ordering::Relaxed);
     if let Err(e) = update(app, |config| config.current = Some(server.url.clone())) {
@@ -455,12 +478,16 @@ fn build_window(app: &AppHandle, url: WebviewUrl, title: &str) -> tauri::Result<
         .initialization_script(STREAM_SCRIPT)
         .initialization_script(LOGIN_SCRIPT)
         .on_page_load(|window, page| match page.event() {
-            PageLoadEvent::Started if matches!(page.url().scheme(), "http" | "https") => {
+            PageLoadEvent::Started => {
                 let state = window.state::<AppState>();
-                state.arrived.store(true, Ordering::Relaxed);
+                if matches!(page.url().scheme(), "http" | "https") {
+                    state.arrived.store(true, Ordering::Relaxed);
+                }
+                // the new page reports again once it is connected
+                *state.screen.lock().unwrap() = Default::default();
+                refresh_resolution_menu(window.app_handle());
             }
             PageLoadEvent::Finished => apply_settings(&window),
-            _ => {}
         })
         // neko takes dropped files itself
         .disable_drag_drop_handler()
@@ -513,6 +540,7 @@ fn free_path(dir: PathBuf, name: PathBuf) -> PathBuf {
 
 struct MenuItems {
     servers: Submenu<tauri::Wry>,
+    resolution: Submenu<tauri::Wry>,
     pause: CheckMenuItem<tauri::Wry>,
     stats: CheckMenuItem<tauri::Wry>,
 }
@@ -542,6 +570,50 @@ fn refresh_servers_menu(app: &AppHandle) {
     }
 }
 
+/// Fit Window and Highest Quality, then every size neko offers with the current one ticked. Only
+/// admins get the list; anyone else sees the current size, greyed out.
+fn refresh_resolution_menu(app: &AppHandle) {
+    let fill = || -> tauri::Result<()> {
+        let menu = &app.state::<MenuItems>().resolution;
+        for item in menu.items()? {
+            menu.remove(&item)?;
+        }
+        let screen = app.state::<AppState>().screen.lock().unwrap().clone();
+        let note = |text: &str| MenuItem::new(app, text, false, None::<&str>);
+        if screen.sizes.is_empty() {
+            match screen.current {
+                Some(size) => {
+                    menu.append(&note(&size.label())?)?;
+                    menu.append(&note("Only a neko admin can change it")?)?;
+                }
+                None => menu.append(&note("Not connected")?)?,
+            }
+            return Ok(());
+        }
+        let pick = |text: &str, size: Option<screen::Size>| -> tauri::Result<MenuItem<tauri::Wry>> {
+            match size {
+                Some(size) => {
+                    let label = format!("{text}: {}", size.label());
+                    MenuItem::with_id(app, size.alias(text), label, true, None::<&str>)
+                }
+                None => note(text),
+            }
+        };
+        menu.append(&pick("Fit Window", screen.fit)?)?;
+        menu.append(&pick("Highest Quality", screen.best)?)?;
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+        for size in &screen.sizes {
+            let on = screen.current == Some(*size);
+            let item = CheckMenuItem::with_id(app, size.id(), size.label(), true, on, None::<&str>)?;
+            menu.append(&item)?;
+        }
+        Ok(())
+    };
+    if let Err(e) = fill() {
+        eprintln!("could not update the Resolution menu: {e}");
+    }
+}
+
 /// The default menu minus Close Window, so that Cmd+W can reach the remote desktop.
 fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let sep = || PredefinedMenuItem::separator(app);
@@ -551,8 +623,11 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let check = |id, text, on| CheckMenuItem::with_id(app, id, text, true, on, None::<&str>);
     let pause = check("pause", "Pause Video When Hidden", true)?;
     let stats = check("stats", "Stream Statistics", false)?;
+    let resolution = Submenu::with_id(app, "resolution", "Resolution", true)?;
+    resolution.append(&MenuItem::new(app, "Not connected", false, None::<&str>)?)?;
     app.manage(MenuItems {
         servers: servers.clone(),
+        resolution: resolution.clone(),
         pause: pause.clone(),
         stats: stats.clone(),
     });
@@ -593,6 +668,8 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
                 &[
                     &reload,
                     &PredefinedMenuItem::fullscreen(app, None)?,
+                    &sep()?,
+                    &resolution,
                     &sep()?,
                     &pause,
                     &stats,
@@ -635,6 +712,18 @@ fn on_menu(app: &AppHandle, id: &str) {
             }
             apply_settings(&window);
         }
+        _ if id.starts_with("screen:") => {
+            // the tick follows what neko reports back, not the click
+            refresh_resolution_menu(app);
+            let size = screen::Size::from_id(id).filter(|s| state.screen.lock().unwrap().offers(s));
+            let on_server = window.url().is_ok_and(|page| state.is_server(&page));
+            if let (Some(size), true) = (size, on_server) {
+                let _ = window.eval(format!(
+                    "window.__nekodesk?.screen({}, {}, {})",
+                    size.width, size.height, size.rate
+                ));
+            }
+        }
         "stats" => {
             let on = items.stats.is_checked().unwrap_or(false);
             state.show_stats.store(on, Ordering::Relaxed);
@@ -671,6 +760,7 @@ pub fn run() {
             saved_login,
             clipboard::clipboard_read,
             clipboard::clipboard_write,
+            screen_changed,
         ])
         .setup(|app| Ok(start(app.handle())?))
         .run(tauri::generate_context!())

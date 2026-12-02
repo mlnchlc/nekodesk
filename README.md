@@ -25,6 +25,8 @@ is bundled.
 - **Pauses the video, not the audio, while out of sight**, to save power.
 - **Disconnects cleanly when you quit** (Cmd+Q or closing the window), so the server stops streaming and frees
   control at once rather than waiting a few seconds for you to come back.
+- **Resolution menu** for neko admins, with two suggestions: the size that fits the window, which is the lightest
+  on the network and both machines, and the highest quality the server offers.
 - **Stream statistics**, to see where a delay comes from.
 - **Leaves Cmd+W and Cmd+R to the remote desktop**, with no menu shortcuts on them.
 - **Fullscreen, microphone and file downloads** through neko's own interface.
@@ -81,8 +83,14 @@ The app is signed ad hoc and not notarised, so on a Mac other than the one that 
 | Stop taking control at login | Release control in neko; nekodesk remembers that too |
 | Keep the video running while out of sight | Untick **View → Pause Video When Hidden** |
 | See codec, frame rate and delays | **View → Stream Statistics** |
+| Change the remote screen size | **View → Resolution** (neko admins only) |
 
 Downloads go to your Downloads folder. Links that open a new window use your default browser.
+
+In **View → Resolution**, **Fit Window** is the largest size whose pixels fit in the space neko gives the picture,
+counted in points, so the remote desktop looks the size of your own and no pixels are streamed only to be scaled away.
+It follows the window as you resize it or go fullscreen, and keeps the current frame rate where it can.
+**Highest Quality** is the largest size, at its highest frame rate. The size applies to everyone watching the server.
 
 ## If the stream feels slow
 
@@ -93,7 +101,7 @@ Turn on **View → Stream Statistics** and use the remote desktop for a minute.
 | High **Round trip** | Distance or network | Wired network, or a server closer to you |
 | Rising **Lost packets** or **Freezes**, high **Jitter buffer** | Unstable network | Wired network, or a lower bitrate on the server |
 | High **Decode**, or rising **Dropped** | The Mac is slow to decode this codec | H264, which Macs usually decode in hardware: `NEKO_CAPTURE_VIDEO_CODEC=h264` on the server |
-| Low **Frames/s** with the rest fine | The server's CPU or capture settings | Lower the resolution or frame rate on the server |
+| Low **Frames/s** with the rest fine | The server's CPU or capture settings | **View → Resolution → Fit Window**, or a lower frame rate |
 
 A dash means macOS does not report that value.
 
@@ -123,7 +131,7 @@ issue.
 - The microphone needs https. A self-signed certificate must be trusted in Keychain first.
 - Clipboard sync needs the exact address you entered. It stops after a redirect to another one (such as http to
   https), and doesn't work with a bare IPv6 address.
-- The video pause, automatic login and keeping control need a neko v3 server. Others keep working without them.
+- The video pause, automatic login, keeping control and the Resolution menu need a neko v3 server. Others keep working without them.
 - After each rebuild of the app, macOS asks once whether nekodesk may use its saved passwords, because an ad-hoc
   signed app changes its signature with each build. Choose **Always Allow**.
 - If automatic login fails (a changed password, for example), neko shows its login form; nekodesk tries again at most

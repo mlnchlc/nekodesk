@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-screen-changed"
+description = "Enables the screen_changed command without any pre-configured scope."
+commands.allow = ["screen_changed"]
+
+[[permission]]
+identifier = "deny-screen-changed"
+description = "Denies the screen_changed command without any pre-configured scope."
+commands.deny = ["screen_changed"]

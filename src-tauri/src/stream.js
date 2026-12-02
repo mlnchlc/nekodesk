@@ -4,8 +4,9 @@
 //  - show stream statistics
 //  - reload the page when neko has given up reconnecting
 //  - take control again after a login if you had it before, and nobody else has it now
+//  - tell the app the remote screen sizes, for its Resolution menu, and set one when picked there
 // The app turns the first two on with __nekodesk.set(); until then they do nothing. Of what the
-// socket carries, only the session and control messages are read.
+// socket carries, only the session, control and screen messages are read.
 ;(() => {
   const PAUSE_AFTER = 10_000
   const LOST_AFTER = 90_000
@@ -56,6 +57,8 @@
       lived = true
       lostAt = 0
       updatePause()
+      // a new session: whether it may see the list is said again
+      screen.current = screen.sizes = null
     })
     ws.addEventListener('close', () => {
       if (socket === ws && !ended) lostAt ||= Date.now()
@@ -137,7 +140,7 @@
 
   function onMessage(data) {
     // most messages are neither, and are not parsed
-    if (typeof data !== 'string' || !/"(system\/init|control\/host)"/.test(data)) return
+    if (typeof data !== 'string' || !/"(system\/(init|admin)|control\/host|screen\/updated)"/.test(data)) return
     let msg
     try {
       msg = JSON.parse(data)
@@ -147,6 +150,7 @@
     const p = msg.payload ?? {}
     if (msg.event === 'system/init') {
       me = p.session_id ?? null
+      setScreen(p.screen_size, screen.sizes)
       // only when nobody has control: asking while someone has it would notify them
       if (me && hadControl() && !p.control_host?.has_host && isOpen())
         socket.send(JSON.stringify({ event: 'control/request' }))
@@ -154,8 +158,53 @@
       // got it: remember; let it go ourselves: forget. Taken by someone else: still wanted next time.
       if (p.has_host && p.host_id === me) store(CONTROL_KEY, '1')
       else if (!p.has_host && p.id === me) store(CONTROL_KEY, null)
+    } else if (msg.event === 'system/admin') {
+      // sent to admins only
+      setScreen(screen.current, Array.isArray(p.screen_sizes_list) ? p.screen_sizes_list : null)
+    } else if (msg.event === 'screen/updated') {
+      setScreen(p, screen.sizes)
     }
   }
+
+  // ---- resolution
+
+  const invoke = window.__TAURI_INTERNALS__?.invoke
+  const screen = { current: null, sizes: null }
+  let reported = ''
+  let reportTimer = 0
+
+  const size = (s) =>
+    s && typeof s === 'object' ? { width: s.width | 0, height: s.height | 0, rate: s.rate | 0 } : null
+
+  function setScreen(current, sizes) {
+    screen.current = size(current)
+    screen.sizes = sizes && sizes.map(size).filter(Boolean)
+    reportScreen()
+  }
+
+  // the space the picture gets: neko's video area, or the whole window
+  function area() {
+    const box = document.querySelector('.video-container') ?? document.querySelector('video')?.parentElement
+    const r = box?.getBoundingClientRect()
+    return r && r.width > 0 && r.height > 0
+      ? { width: r.width, height: r.height }
+      : { width: window.innerWidth, height: window.innerHeight }
+  }
+
+  // later, so that a burst of messages or resizes makes one report
+  function reportScreen() {
+    clearTimeout(reportTimer)
+    reportTimer = setTimeout(() => {
+      if (!invoke || !screen.current) return
+      const report = { ...screen, area: area() }
+      const json = JSON.stringify(report)
+      if (json === reported) return
+      reported = json
+      invoke('screen_changed', { report }).catch(() => {})
+    }, 250)
+  }
+
+  window.addEventListener('resize', reportScreen)
 
   // ---- recovery
 
@@ -274,6 +323,11 @@
         if (settings.stats === !!stats) return
         settings.stats = !!stats
         updateStats()
+      },
+      screen(width, height, rate) {
+        if (!isOpen()) return false
+        socket.send(JSON.stringify({ event: 'screen/set', payload: { width, height, rate } }))
+        return true
       },
       // The app is quitting: close cleanly, so that the server stops streaming and frees control
       // at once, instead of waiting a few seconds for a client that might come back.

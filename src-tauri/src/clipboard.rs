@@ -11,12 +11,12 @@ pub const SCRIPT: &str = include_str!("clipboard.js");
 
 /// Capabilities cannot be revoked at run time, so a server used earlier still has one. Only the
 /// current server may use the clipboard.
-fn check_origin(window: &WebviewWindow, state: &AppState) -> Result<(), String> {
+pub(crate) fn check_origin(window: &WebviewWindow, state: &AppState) -> Result<(), String> {
     let page = window.url().map_err(|e| e.to_string())?;
     if state.is_server(&page) {
         Ok(())
     } else {
-        Err("this page may not use the clipboard".into())
+        Err("this page may not do that".into())
     }
 }
 
