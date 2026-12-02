@@ -1,15 +1,18 @@
 // Runs before neko's scripts, like clipboard.js. It finds neko's websocket and peer connection as
-// they are created, without changing how they work or reading what they carry, in order to:
+// they are created, without changing how they work, in order to:
 //  - stop the video, never the audio, while the window is out of sight
 //  - show stream statistics
 //  - reload the page when neko has given up reconnecting
-// The app turns the first two on with __nekodesk.set(); until then they do nothing.
+//  - take control again after a login if you had it before, and nobody else has it now
+// The app turns the first two on with __nekodesk.set(); until then they do nothing. Of what the
+// socket carries, only the session and control messages are read.
 ;(() => {
   const PAUSE_AFTER = 10_000
   const LOST_AFTER = 90_000
   const RELOAD_MIN = 30_000
   const RELOAD_MAX = 300_000
   const RELOAD_KEY = 'nekodesk_reload'
+  const CONTROL_KEY = 'nekodesk_control'
 
   const settings = { pause: false, stats: false }
   let socket = null
@@ -56,6 +59,7 @@
     ws.addEventListener('close', () => {
       if (socket === ws && !ended) lostAt ||= Date.now()
     })
+    ws.addEventListener('message', (e) => socket === ws && onMessage(e.data))
   })
 
   watch('RTCPeerConnection', (pc) => {
@@ -110,6 +114,45 @@
   document.addEventListener('visibilitychange', updatePause)
   for (const ev of ['enterpictureinpicture', 'leavepictureinpicture', 'webkitpresentationmodechanged'])
     document.addEventListener(ev, updatePause, true)
+
+  // ---- control
+
+  let me = null // our session id
+
+  const store = (key, value) => {
+    try {
+      value === null ? localStorage.removeItem(key) : localStorage.setItem(key, value)
+    } catch {}
+  }
+  const hadControl = () => {
+    try {
+      return localStorage.getItem(CONTROL_KEY) === '1'
+    } catch {
+      return false
+    }
+  }
+
+  function onMessage(data) {
+    // most messages are neither, and are not parsed
+    if (typeof data !== 'string' || !/"(system\/init|control\/host)"/.test(data)) return
+    let msg
+    try {
+      msg = JSON.parse(data)
+    } catch {
+      return
+    }
+    const p = msg.payload ?? {}
+    if (msg.event === 'system/init') {
+      me = p.session_id ?? null
+      // only when nobody has control: asking while someone has it would notify them
+      if (me && hadControl() && !p.control_host?.has_host && isOpen())
+        socket.send(JSON.stringify({ event: 'control/request' }))
+    } else if (msg.event === 'control/host' && me) {
+      // got it: remember; let it go ourselves: forget. Taken by someone else: still wanted next time.
+      if (p.has_host && p.host_id === me) store(CONTROL_KEY, '1')
+      else if (!p.has_host && p.id === me) store(CONTROL_KEY, null)
+    }
+  }
 
   // ---- recovery
 

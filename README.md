@@ -17,6 +17,8 @@ is bundled.
   position.
 - **Logs you in automatically** when neko has forgotten you (after a server restart, for example), with the password
   kept in your Mac's Keychain.
+- **Keeps control of the remote desktop across logins:** if you had control, it takes it again when you reconnect,
+  unless someone else has it.
 - **Clipboard sync** in both directions, including on plain-http servers.
 - **Tells you when the server is down**, with retry, instead of a blank window.
 - **Reconnects after sleep or a long network drop**, when neko itself has stopped trying.
@@ -74,6 +76,7 @@ The app is signed ad hoc and not notarised, so on a Mac other than the one that 
 | Log in automatically | Fill in **Log in automatically** when adding or editing a server |
 | Use plain http | Type `http://` in the address; otherwise `https://` is assumed |
 | Reload the page | **View → Reload** |
+| Stop taking control at login | Release control in neko; nekodesk remembers that too |
 | Keep the video running while out of sight | Untick **View → Pause Video When Hidden** |
 | See codec, frame rate and delays | **View → Stream Statistics** |
 
@@ -118,7 +121,7 @@ issue.
 - The microphone needs https. A self-signed certificate must be trusted in Keychain first.
 - Clipboard sync needs the exact address you entered. It stops after a redirect to another one (such as http to
   https), and doesn't work with a bare IPv6 address.
-- The video pause and automatic login need a neko v3 server. Others keep working without them.
+- The video pause, automatic login and keeping control need a neko v3 server. Others keep working without them.
 - After each rebuild of the app, macOS asks once whether nekodesk may use its saved passwords, because an ad-hoc
   signed app changes its signature with each build. Choose **Always Allow**.
 - If automatic login fails (a changed password, for example), neko shows its login form; nekodesk tries again at most
@@ -140,7 +143,7 @@ cd src-tauri && cargo test
 | `src-tauri/src/lib.rs` | Window, menu, navigation and permissions |
 | `src-tauri/src/server.rs` | Server list, address handling, reachability check, saved config |
 | `src-tauri/src/clipboard.rs`, `clipboard.js` | Clipboard bridge |
-| `src-tauri/src/stream.js` | Video pause, statistics and reconnecting, injected into neko's page |
+| `src-tauri/src/stream.js` | Video pause, statistics, reconnecting and keeping control, injected into neko's page |
 | `src-tauri/src/login.js`, `keychain.rs` | Automatic login and the Keychain |
 
 ## License
