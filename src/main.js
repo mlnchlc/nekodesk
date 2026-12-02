@@ -1,17 +1,66 @@
 const { invoke } = window.__TAURI__.core
 const $ = (id) => document.getElementById(id)
-const views = ['connecting', 'setup', 'unreachable']
-
+const views = ['connecting', 'servers', 'edit', 'unreachable']
 const show = (view) => views.forEach((v) => ($(v).hidden = v !== view))
-let target = ''
+const message = (e) => e?.message ?? String(e)
+const hostOf = (url) => new URL(url).host
 
-function setup(error = '') {
-  show('setup')
-  $('url').value = target
-  $('error').textContent = error
-  $('error').hidden = !error
+let list = { servers: [], current: null }
+let editing = null // the server being edited; null when adding
+let target = null // the address being opened
+
+const refresh = async () => (list = await invoke('list_servers'))
+
+function setError(id, text = '') {
+  $(id).textContent = text
+  $(id).hidden = !text
+}
+
+function showServers(error = '') {
+  const ul = $('list')
+  ul.replaceChildren()
+  for (const s of list.servers) {
+    const li = document.createElement('li')
+    const info = document.createElement('div')
+    const title = document.createElement('strong')
+    title.textContent = s.label
+    const sub = document.createElement('span')
+    const login = s.username ? ` · ${s.username}${s.has_password ? ', password in Keychain' : ''}` : ''
+    sub.textContent = s.url.replace(/^https?:\/\//, '') + login
+    info.append(title, sub)
+    const open = document.createElement('button')
+    open.type = 'button'
+    open.textContent = 'Open'
+    open.className = s.url === list.current ? 'primary' : ''
+    open.addEventListener('click', () => connect(s.url))
+    const edit = document.createElement('button')
+    edit.type = 'button'
+    edit.textContent = 'Edit'
+    edit.addEventListener('click', () => showEdit(s))
+    li.append(info, open, edit)
+    ul.append(li)
+  }
+  setError('list-error', error)
+  show('servers')
+  ul.querySelector('button.primary, button')?.focus()
+}
+
+function showEdit(server = null, error = '') {
+  editing = server
+  $('edit-title').textContent = server ? `Edit ${server.label}` : 'Add a server'
+  $('url').value = server?.url ?? ''
+  $('name').value = server?.name ?? ''
+  $('username').value = server?.username ?? ''
+  $('password').value = ''
+  $('password').placeholder = server?.has_password ? 'Saved; type to replace' : ''
+  $('forget').checked = false
+  $('forget-row').hidden = !server?.has_password
+  $('cancel').hidden = !list.servers.length
+  $('remove').hidden = !server
+  $('remove').textContent = 'Remove'
+  setError('error', error)
+  show('edit')
   $('url').focus()
-  $('url').select()
 }
 
 async function connect(url, force = false) {
@@ -20,8 +69,8 @@ async function connect(url, force = false) {
   try {
     await invoke('connect', { url, force })
   } catch (e) {
-    if (e?.kind !== 'unreachable') return setup(e?.message ?? String(e))
-    unreachable(e.host)
+    if (e?.kind === 'unreachable') return unreachable(e.host)
+    showServers(message(e))
   }
 }
 
@@ -31,28 +80,53 @@ function unreachable(host) {
   $('retry').focus()
 }
 
-$('setup').addEventListener('submit', (e) => {
+$('edit').addEventListener('submit', async (e) => {
   e.preventDefault()
-  connect($('url').value)
-})
-$('retry').addEventListener('click', () => connect(target))
-$('force').addEventListener('click', () => connect(target, true))
-$('change').addEventListener('click', () => setup())
-$('forget').addEventListener('click', async () => {
+  let url
   try {
-    await invoke('forget_server')
-  } catch (e) {
-    return setup(String(e))
+    url = await invoke('save_server', {
+      original: editing?.url ?? null,
+      url: $('url').value,
+      name: $('name').value,
+      username: $('username').value,
+      password: $('password').value || null,
+      forgetPassword: $('forget').checked,
+    })
+  } catch (err) {
+    return setError('error', message(err))
   }
-  target = ''
-  $('forget').hidden = true
-  setup()
+  await refresh()
+  connect(url)
 })
 
-const saved = await invoke('get_server')
-$('forget').hidden = !saved
-target = saved ?? ''
+$('cancel').addEventListener('click', () => showServers())
+$('add').addEventListener('click', () => showEdit())
+$('retry').addEventListener('click', () => connect(target))
+$('force').addEventListener('click', () => connect(target, true))
+$('all').addEventListener('click', async () => showServers(await refresh().then(() => '', message)))
+
+// a second click confirms, so that one slip cannot remove a server and its saved password
+$('remove').addEventListener('click', async () => {
+  if ($('remove').textContent === 'Remove') return ($('remove').textContent = 'Click again to remove')
+  try {
+    await invoke('remove_server', { url: editing.url })
+  } catch (e) {
+    return setError('error', message(e))
+  }
+  await refresh()
+  list.servers.length ? showServers() : showEdit()
+})
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !$('edit').hidden && list.servers.length) showServers()
+})
+
 const query = new URLSearchParams(location.search)
-if (!saved || query.has('change')) setup()
-else if (query.has('unreachable')) unreachable(new URL(saved).hostname)
-else connect(saved)
+await refresh()
+const current = list.servers.find((s) => s.url === list.current)
+if (query.has('add') || !list.servers.length) showEdit()
+else if (query.has('change') || !current) showServers()
+else if (query.has('unreachable')) {
+  target = current.url
+  unreachable(hostOf(current.url))
+} else connect(current.url)

@@ -10,15 +10,39 @@
   <body>
     <p id="connecting" role="status" hidden>Connecting…</p>
 
-    <form id="setup" hidden>
-      <h1>Connect to neko</h1>
-      <label for="url">Server address</label>
-      <input id="url" type="text" placeholder="https://neko.example.com" autocomplete="off"
-        autocapitalize="off" autocorrect="off" spellcheck="false" />
-      <p id="error" role="alert" hidden></p>
+    <section id="servers" hidden>
+      <h1>Servers</h1>
+      <ul id="list"></ul>
+      <p id="list-error" class="error" role="alert" hidden></p>
       <div class="actions">
-        <button type="submit" class="primary">Connect</button>
-        <button type="button" id="forget" hidden>Forget this server</button>
+        <button type="button" id="add">Add server</button>
+      </div>
+    </section>
+
+    <form id="edit" hidden>
+      <h1 id="edit-title">Add a server</h1>
+      <label for="url">Address</label>
+      <input id="url" type="text" placeholder="https://neko.example.com" autocomplete="off"
+        autocapitalize="off" autocorrect="off" spellcheck="false" required />
+      <label for="name">Name <span class="hint">optional</span></label>
+      <input id="name" type="text" placeholder="Shown in the Servers menu" autocomplete="off" />
+      <fieldset>
+        <legend>Log in automatically <span class="hint">optional</span></legend>
+        <label for="username">Name in neko</label>
+        <input id="username" type="text" autocomplete="off" autocapitalize="off" autocorrect="off"
+          spellcheck="false" />
+        <label for="password">Password</label>
+        <input id="password" type="password" autocomplete="off" />
+        <p class="hint" id="password-hint">Kept in your Mac's Keychain.</p>
+        <label class="check" id="forget-row" hidden>
+          <input type="checkbox" id="forget" /> Forget the saved password
+        </label>
+      </fieldset>
+      <p id="error" class="error" role="alert" hidden></p>
+      <div class="actions">
+        <button type="submit" class="primary">Save and open</button>
+        <button type="button" id="cancel">Cancel</button>
+        <button type="button" id="remove" class="danger" hidden>Remove</button>
       </div>
     </form>
 
@@ -28,7 +52,7 @@
       <div class="actions">
         <button type="button" class="primary" id="retry">Retry</button>
         <button type="button" id="force">Open anyway</button>
-        <button type="button" id="change">Change server</button>
+        <button type="button" id="all">All servers</button>
       </div>
     </section>
   </body>

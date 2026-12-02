@@ -3,5 +3,10 @@
   "identifier": "default",
   "description": "The local connect page. The neko server's page gets its own capability in lib.rs.",
   "windows": ["main"],
-  "permissions": ["allow-get-server", "allow-connect", "allow-forget-server"]
+  "permissions": [
+    "allow-list-servers",
+    "allow-save-server",
+    "allow-remove-server",
+    "allow-connect"
+  ]
 }

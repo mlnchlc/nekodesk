@@ -1,4 +1,5 @@
 mod clipboard;
+mod keychain;
 mod server;
 
 use std::{
@@ -13,6 +14,7 @@ use std::{
 };
 
 use serde::Serialize;
+use server::{Config, Server};
 use tauri::{
     ipc::CapabilityBuilder,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
@@ -29,18 +31,20 @@ const WINDOW: &str = "main";
 const LOCAL_PAGE: &str = "tauri://localhost/index.html";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const STREAM_SCRIPT: &str = include_str!("stream.js");
+const LOGIN_SCRIPT: &str = include_str!("login.js");
 /// Shown until a page has drawn itself, so that the window does not flash white.
 const BACKGROUND: Color = Color(31, 32, 35, 255);
 
 #[derive(Default)]
 pub(crate) struct AppState {
-    /// The server the window is on, or last was on.
+    /// What is in config.json. It is saved while still locked, so writes cannot cross.
+    config: Mutex<Config>,
+    /// The address of the server the window is on, or last was on.
     server: Mutex<Option<Url>>,
     /// Origins that already have a capability; it lasts until the app quits.
     granted: Mutex<HashSet<String>>,
     /// Some web page has loaded: the server's, or one it sent us to.
     arrived: AtomicBool,
-    pause_when_hidden: AtomicBool,
     /// Off at every start.
     show_stats: AtomicBool,
 }
@@ -75,46 +79,206 @@ fn config_path(app: &AppHandle) -> tauri::Result<PathBuf> {
     Ok(app.path().app_config_dir()?.join("config.json"))
 }
 
-#[tauri::command]
-fn get_server(app: AppHandle) -> Option<String> {
-    let path = config_path(&app).ok()?;
-    server::load(&path).url().map(|url| url.to_string())
+/// Changes the config and saves it.
+fn update<R>(app: &AppHandle, change: impl FnOnce(&mut Config) -> R) -> Result<R, String> {
+    let path = config_path(app).map_err(|e| e.to_string())?;
+    let state = app.state::<AppState>();
+    let mut config = state.config.lock().unwrap();
+    let result = change(&mut config);
+    server::save(&path, &config).map_err(|e| format!("could not save the settings: {e}"))?;
+    Ok(result)
 }
 
-/// Saves the server and opens it in the window. `force` skips the reachability check.
+#[derive(Serialize)]
+struct ServerView {
+    url: String,
+    label: String,
+    name: String,
+    username: String,
+    has_password: bool,
+}
+
+#[derive(Serialize)]
+struct ServerList {
+    servers: Vec<ServerView>,
+    current: Option<String>,
+}
+
+#[tauri::command]
+fn list_servers(state: State<'_, AppState>) -> ServerList {
+    let config = state.config.lock().unwrap();
+    ServerList {
+        servers: config
+            .servers
+            .iter()
+            .map(|s| ServerView {
+                url: s.url.clone(),
+                label: s.label(),
+                name: s.name.clone(),
+                username: s.username.clone(),
+                has_password: s.has_password,
+            })
+            .collect(),
+        current: config.current.clone(),
+    }
+}
+
+/// Adds a server, or changes the one at `original`. A `usr` or `pwd` in the address counts as
+/// typed into the fields, and leaves the address. `password: None` keeps a saved password.
+/// Returns the server's address as saved.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(async)]
+fn save_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    original: Option<String>,
+    url: String,
+    name: String,
+    username: String,
+    password: Option<String>,
+    forget_password: bool,
+) -> Result<String, ConnectError> {
+    let invalid = |message: &str| ConnectError::Invalid {
+        message: message.into(),
+    };
+    let parsed = server::normalize(&url).map_err(|message| ConnectError::Invalid { message })?;
+    let (clean, url_user, url_pass) = server::split_login(&parsed);
+    let key = clean.to_string();
+    let username = Some(username.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .or(url_user)
+        .unwrap_or_default();
+    let password = password.filter(|p| !p.is_empty()).or(url_pass);
+    if password.is_some() && username.is_empty() {
+        return Err(invalid("Enter the login name that goes with the password."));
+    }
+
+    let old = {
+        let config = state.config.lock().unwrap();
+        if original.as_deref() != Some(key.as_str()) && config.get(&key).is_some() {
+            return Err(invalid("That server is already in your list."));
+        }
+        original.as_deref().and_then(|o| config.get(o)).cloned()
+    };
+
+    // the Keychain first, so that a failure there changes nothing
+    let had_password = old.as_ref().is_some_and(|o| o.has_password);
+    let has_password = if let Some(password) = &password {
+        keychain::set(&key, password).map_err(ConnectError::failed)?;
+        true
+    } else if forget_password || username.is_empty() || !had_password {
+        false
+    } else if old.as_ref().is_some_and(|o| o.url != key) {
+        // the address changed: the password moves with it
+        let moved = keychain::get(&old.as_ref().unwrap().url).map_err(ConnectError::failed)?;
+        match moved {
+            Some(p) => keychain::set(&key, &p).map(|_| true).map_err(ConnectError::failed)?,
+            None => false,
+        }
+    } else {
+        true
+    };
+    if let Some(old) = old.as_ref().filter(|o| o.has_password) {
+        if old.url != key || !has_password {
+            let _ = keychain::delete(&old.url);
+        }
+    }
+
+    let entry = Server {
+        url: key.clone(),
+        name: name.trim().to_string(),
+        username,
+        has_password,
+    };
+    update(&app, |config| {
+        let at = original
+            .as_deref()
+            .and_then(|o| config.servers.iter().position(|s| s.url == o));
+        match at {
+            Some(i) => config.servers[i] = entry,
+            None => config.servers.push(entry),
+        }
+        if original.is_some() && config.current == original {
+            config.current = Some(key.clone());
+        }
+    })
+    .map_err(ConnectError::failed)?;
+    refresh_servers_menu(&app);
+    Ok(key)
+}
+
+#[tauri::command(async)]
+fn remove_server(app: AppHandle, state: State<'_, AppState>, url: String) -> Result<(), String> {
+    let had_password = update(&app, |config| {
+        let had = config.get(&url).is_some_and(|s| s.has_password);
+        config.remove(&url);
+        had
+    })?;
+    {
+        let mut current = state.server.lock().unwrap();
+        if current.as_ref().is_some_and(|c| c.as_str() == url) {
+            *current = None;
+        }
+    }
+    refresh_servers_menu(&app);
+    if had_password {
+        keychain::delete(&url)?;
+    }
+    Ok(())
+}
+
+/// Opens a saved server. `force` skips the reachability check.
 #[tauri::command(async)]
 fn connect(
     app: AppHandle,
-    window: WebviewWindow,
     state: State<'_, AppState>,
     url: String,
     force: bool,
 ) -> Result<(), ConnectError> {
-    let url = server::normalize(&url).map_err(|message| ConnectError::Invalid { message })?;
-    if !force && !server::reachable(&url, CONNECT_TIMEOUT) {
+    let server = state.config.lock().unwrap().get(&url).cloned();
+    let server = server.ok_or(ConnectError::Invalid {
+        message: "That server is not in your list.".into(),
+    })?;
+    let address = server.url().ok_or(ConnectError::Invalid {
+        message: "That address isn't valid.".into(),
+    })?;
+    if !force && !server::reachable(&address, CONNECT_TIMEOUT) {
         return Err(ConnectError::Unreachable {
-            host: url.host_str().unwrap_or_default().to_string(),
+            host: address.host_str().unwrap_or_default().to_string(),
         });
     }
-    let path = config_path(&app).map_err(ConnectError::failed)?;
-    let mut config = server::load(&path);
-    config.server = Some(url.to_string());
-    server::save(&path, &config).map_err(ConnectError::failed)?;
-    grant_clipboard(&app, &state, &url).map_err(ConnectError::failed)?;
-    *state.server.lock().unwrap() = Some(url.clone());
-    window.navigate(url).map_err(ConnectError::failed)
+    open_server(&app, &server, false).map_err(ConnectError::failed)
 }
 
-#[tauri::command]
-fn forget_server(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    *state.server.lock().unwrap() = None;
-    let path = config_path(&app).map_err(|e| e.to_string())?;
-    let mut config = server::load(&path);
-    config.server = None;
-    server::save(&path, &config).map_err(|e| e.to_string())
+#[derive(Serialize)]
+struct Login {
+    username: String,
+    password: String,
 }
 
-/// Lets pages on the server's origin call the clipboard commands, and nothing else.
+/// For login.js on the current server's page.
+#[tauri::command(async)]
+fn saved_login(window: WebviewWindow, state: State<'_, AppState>) -> Result<Option<Login>, String> {
+    let page = window.url().map_err(|e| e.to_string())?;
+    if !state.is_server(&page) {
+        return Err("this page may not use the saved login".into());
+    }
+    let server = {
+        let current = state.server.lock().unwrap();
+        let config = state.config.lock().unwrap();
+        current.as_ref().and_then(|c| config.get(c.as_str()).cloned())
+    };
+    let Some(server) = server.filter(|s| s.has_password) else {
+        return Ok(None);
+    };
+    Ok(keychain::get(&server.url)?.map(|password| Login {
+        username: server.username,
+        password,
+    }))
+}
+
+/// Lets pages on the server's origin call the clipboard commands and get the saved login, and
+/// nothing else.
 fn grant_clipboard(app: &AppHandle, state: &AppState, url: &Url) -> tauri::Result<()> {
     // Tauri's URL patterns cannot express IPv6 addresses: connect without the clipboard bridge
     if matches!(url.host(), Some(url::Host::Ipv6(_))) {
@@ -131,7 +295,8 @@ fn grant_clipboard(app: &AppHandle, state: &AppState, url: &Url) -> tauri::Resul
             .remote(origin.clone())
             .window(WINDOW)
             .permission("allow-clipboard-read")
-            .permission("allow-clipboard-write"),
+            .permission("allow-clipboard-write")
+            .permission("allow-saved-login"),
     )?;
     granted.insert(origin);
     Ok(())
@@ -155,39 +320,49 @@ fn apply_settings(window: &WebviewWindow) {
     }
     let _ = window.eval(format!(
         "window.__nekodesk?.set({{ pause: {}, stats: {} }})",
-        state.pause_when_hidden.load(Ordering::Relaxed),
+        state.config.lock().unwrap().pause_when_hidden,
         state.show_stats.load(Ordering::Relaxed),
     ));
 }
 
-/// Opens the saved server straight away. If it turns out not to answer before any page has
-/// loaded, the window goes to the local page instead.
-fn start(app: &AppHandle) -> tauri::Result<()> {
-    let state = app.state::<AppState>();
-    let config = config_path(app).map(|p| server::load(&p)).unwrap_or_default();
-    state
-        .pause_when_hidden
-        .store(config.pause_when_hidden, Ordering::Relaxed);
-    app.state::<MenuItems>()
-        .pause
-        .set_checked(config.pause_when_hidden)?;
-
-    let Some(url) = config.url() else {
-        return build_window(app, WebviewUrl::App("index.html".into()));
+/// Opens the server in the window straight away. With `check`, the window goes to the local page
+/// if the server turns out not to answer before any page has loaded.
+fn open_server(app: &AppHandle, server: &Server, check: bool) -> tauri::Result<()> {
+    let (Some(address), Some(open)) = (server.url(), server.open_url()) else {
+        return Ok(());
     };
-    grant_clipboard(app, &state, &url)?;
-    *state.server.lock().unwrap() = Some(url.clone());
-    build_window(app, WebviewUrl::External(url.clone()))?;
+    let state = app.state::<AppState>();
+    grant_clipboard(app, &state, &address)?;
+    *state.server.lock().unwrap() = Some(address.clone());
+    state.arrived.store(false, Ordering::Relaxed);
+    if let Err(e) = update(app, |config| config.current = Some(server.url.clone())) {
+        eprintln!("{e}");
+    }
+    refresh_servers_menu(app);
+
+    let title = server.label();
+    match app.get_webview_window(WINDOW) {
+        Some(window) => {
+            window.set_title(&title)?;
+            window.navigate(open)?;
+        }
+        None => build_window(app, WebviewUrl::External(open), &title)?,
+    }
+    if !check {
+        return Ok(());
+    }
 
     let app = app.clone();
     thread::spawn(move || {
-        if server::reachable(&url, CONNECT_TIMEOUT) {
+        if server::reachable(&address, CONNECT_TIMEOUT) {
             return;
         }
         // on the main thread, like page loads, so that the two cannot cross
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if !handle.state::<AppState>().arrived.load(Ordering::Relaxed) {
+            let state = handle.state::<AppState>();
+            let still = state.server.lock().unwrap().as_ref() == Some(&address);
+            if still && !state.arrived.load(Ordering::Relaxed) {
                 open_local(&handle, "?unreachable");
             }
         });
@@ -195,25 +370,57 @@ fn start(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+fn start(app: &AppHandle) -> tauri::Result<()> {
+    let mut config = server::load(&config_path(app)?);
+    let moved = config.migrate();
+    if let Some((url, password)) = &moved {
+        if let Err(e) = keychain::set(url, password) {
+            eprintln!("could not move the saved password to the Keychain: {e}");
+            if let Some(server) = config.get_mut(url) {
+                server.has_password = false;
+            }
+        }
+    }
+    let state = app.state::<AppState>();
+    *state.config.lock().unwrap() = config.clone();
+    if moved.is_some() || config.current.is_some() && config.current().is_none() {
+        // the password leaves the file now
+        if let Err(e) = update(app, |_| ()) {
+            eprintln!("{e}");
+        }
+    }
+    app.state::<MenuItems>()
+        .pause
+        .set_checked(config.pause_when_hidden)?;
+    refresh_servers_menu(app);
+
+    match config.current() {
+        Some(server) => open_server(app, server, true),
+        None => build_window(app, WebviewUrl::App("index.html".into()), "nekodesk"),
+    }
+}
+
 /// `query` selects what the local page shows. It is not a fragment, because the page has to load
 /// even when it is already open.
 fn open_local(app: &AppHandle, query: &str) {
     if let Some(window) = app.get_webview_window(WINDOW) {
+        let _ = window.set_title("nekodesk");
         let page = format!("{LOCAL_PAGE}{query}");
         let _ = window.navigate(page.parse().expect("valid local page URL"));
     }
 }
 
-fn build_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<()> {
+fn build_window(app: &AppHandle, url: WebviewUrl, title: &str) -> tauri::Result<()> {
     let nav = app.clone();
     let opener = app.clone();
     WebviewWindowBuilder::new(app, WINDOW, url)
-        .title("nekodesk")
+        .title(title)
         .inner_size(1280.0, 800.0)
         .min_inner_size(480.0, 320.0)
         .background_color(BACKGROUND)
         .initialization_script(clipboard::SCRIPT)
         .initialization_script(STREAM_SCRIPT)
+        .initialization_script(LOGIN_SCRIPT)
         .on_page_load(|window, page| match page.event() {
             PageLoadEvent::Started if matches!(page.url().scheme(), "http" | "https") => {
                 let state = window.state::<AppState>();
@@ -272,21 +479,47 @@ fn free_path(dir: PathBuf, name: PathBuf) -> PathBuf {
 }
 
 struct MenuItems {
+    servers: Submenu<tauri::Wry>,
     pause: CheckMenuItem<tauri::Wry>,
     stats: CheckMenuItem<tauri::Wry>,
+}
+
+/// One item per saved server, the current one ticked, then Add and Manage.
+fn refresh_servers_menu(app: &AppHandle) {
+    let fill = || -> tauri::Result<()> {
+        let menu = &app.state::<MenuItems>().servers;
+        for item in menu.items()? {
+            menu.remove(&item)?;
+        }
+        let config = app.state::<AppState>().config.lock().unwrap().clone();
+        for server in &config.servers {
+            let on = config.current.as_deref() == Some(server.url.as_str());
+            let id = format!("server:{}", server.url);
+            menu.append(&CheckMenuItem::with_id(app, id, server.label(), true, on, None::<&str>)?)?;
+        }
+        if !config.servers.is_empty() {
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+        }
+        menu.append(&MenuItem::with_id(app, "add-server", "Add Server…", true, None::<&str>)?)?;
+        let manage = MenuItem::with_id(app, "manage-servers", "Manage Servers…", true, Some("CmdOrCtrl+,"))?;
+        menu.append(&manage)
+    };
+    if let Err(e) = fill() {
+        eprintln!("could not update the Servers menu: {e}");
+    }
 }
 
 /// The default menu minus Close Window, so that Cmd+W can reach the remote desktop.
 fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let sep = || PredefinedMenuItem::separator(app);
-    let change =
-        MenuItem::with_id(app, "change-server", "Change Server…", true, Some("CmdOrCtrl+,"))?;
+    let servers = Submenu::with_id(app, "servers", "Servers", true)?;
     // no shortcut: Cmd+R belongs to the remote desktop
     let reload = MenuItem::with_id(app, "reload", "Reload", true, None::<&str>)?;
     let check = |id, text, on| CheckMenuItem::with_id(app, id, text, true, on, None::<&str>);
     let pause = check("pause", "Pause Video When Hidden", true)?;
     let stats = check("stats", "Stream Statistics", false)?;
     app.manage(MenuItems {
+        servers: servers.clone(),
         pause: pause.clone(),
         stats: stats.clone(),
     });
@@ -299,8 +532,6 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
                 true,
                 &[
                     &PredefinedMenuItem::about(app, None, None)?,
-                    &sep()?,
-                    &change,
                     &sep()?,
                     &PredefinedMenuItem::hide(app, None)?,
                     &PredefinedMenuItem::hide_others(app, None)?,
@@ -334,6 +565,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
                     &stats,
                 ],
             )?,
+            &servers,
         ],
     )
 }
@@ -345,7 +577,16 @@ fn on_menu(app: &AppHandle, id: &str) {
     let state = app.state::<AppState>();
     let items = app.state::<MenuItems>();
     match id {
-        "change-server" => open_local(app, "?change"),
+        "manage-servers" => open_local(app, "?change"),
+        "add-server" => open_local(app, "?add"),
+        _ if id.starts_with("server:") => {
+            let server = state.config.lock().unwrap().get(&id["server:".len()..]).cloned();
+            if let Some(server) = server {
+                if let Err(e) = open_server(app, &server, true) {
+                    eprintln!("could not open {}: {e}", server.url);
+                }
+            }
+        }
         // with nothing loaded yet there is nothing to reload; the local page connects again
         "reload" if !state.arrived.load(Ordering::Relaxed) => open_local(app, ""),
         "reload" => {
@@ -353,13 +594,8 @@ fn on_menu(app: &AppHandle, id: &str) {
         }
         "pause" => {
             let on = items.pause.is_checked().unwrap_or(true);
-            state.pause_when_hidden.store(on, Ordering::Relaxed);
-            if let Ok(path) = config_path(app) {
-                let mut config = server::load(&path);
-                config.pause_when_hidden = on;
-                if let Err(e) = server::save(&path, &config) {
-                    eprintln!("could not save the settings: {e}");
-                }
+            if let Err(e) = update(app, |config| config.pause_when_hidden = on) {
+                eprintln!("{e}");
             }
             apply_settings(&window);
         }
@@ -385,9 +621,11 @@ pub fn run() {
         .menu(build_menu)
         .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
         .invoke_handler(tauri::generate_handler![
-            get_server,
+            list_servers,
+            save_server,
+            remove_server,
             connect,
-            forget_server,
+            saved_login,
             clipboard::clipboard_read,
             clipboard::clipboard_write,
         ])

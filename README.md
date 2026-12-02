@@ -13,7 +13,10 @@ is bundled.
 
 ## Features
 
-- **Remembers your server** and its window size and position, and opens straight into it; neko keeps your login.
+- **Several servers**, switched from the **Servers** menu. It reopens the last one, at the same window size and
+  position.
+- **Logs you in automatically** when neko has forgotten you (after a server restart, for example), with the password
+  kept in your Mac's Keychain.
 - **Clipboard sync** in both directions, including on plain-http servers.
 - **Tells you when the server is down**, with retry, instead of a blank window.
 - **Reconnects after sleep or a long network drop**, when neko itself has stopped trying.
@@ -66,12 +69,13 @@ The app is signed ad hoc and not notarised, so on a Mac other than the one that 
 
 | To | Do this |
 |---|---|
-| Switch or forget the server | **Change Server…** (Cmd+,) |
+| Switch servers | **Servers** menu |
+| Add, edit or remove servers | **Servers → Manage Servers…** (Cmd+,) |
+| Log in automatically | Fill in **Log in automatically** when adding or editing a server |
+| Use plain http | Type `http://` in the address; otherwise `https://` is assumed |
 | Reload the page | **View → Reload** |
 | Keep the video running while out of sight | Untick **View → Pause Video When Hidden** |
 | See codec, frame rate and delays | **View → Stream Statistics** |
-| Use plain http | Type `http://` in the address; otherwise `https://` is assumed |
-| Log in automatically | Add `?usr=NAME&pwd=PASSWORD` to the address (see [Security](#security)) |
 
 Downloads go to your Downloads folder. Links that open a new window use your default browser.
 
@@ -98,8 +102,12 @@ Only connect to servers you trust. A neko page in nekodesk gets a little more ac
 - **Plain http is not encrypted.** Someone on the same network could alter the page and reach your clipboard, so prefer
   https outside networks you trust.
 - **There is no address bar.** If your server sends you to a login page, you can't see its address.
-- **Passwords in the address** are stored unencrypted in
-  `~/Library/Application Support/io.github.nekodesk.client/config.json`, readable only by your user.
+- **Saved passwords** are in the Keychain (service `nekodesk`, account the server's address). nekodesk gives a
+  password only to the page of the server it belongs to, which needs it to log in, and only when that server is the
+  one open. Over plain http it is sent unencrypted, as when you type it into neko.
+- **Addresses with `?usr=…&pwd=…`**, typed in or saved by version 0.1, have the password moved into the Keychain
+  and taken out of the address. The server list in
+  `~/Library/Application Support/io.github.nekodesk.client/config.json` holds no passwords.
 
 To report a vulnerability, please use GitHub's private reporting (the repository's **Security** tab) rather than a public
 issue.
@@ -110,7 +118,11 @@ issue.
 - The microphone needs https. A self-signed certificate must be trusted in Keychain first.
 - Clipboard sync needs the exact address you entered. It stops after a redirect to another one (such as http to
   https), and doesn't work with a bare IPv6 address.
-- The video pause needs a neko v3 server. Others keep streaming.
+- The video pause and automatic login need a neko v3 server. Others keep working without them.
+- After each rebuild of the app, macOS asks once whether nekodesk may use its saved passwords, because an ad-hoc
+  signed app changes its signature with each build. Choose **Always Allow**.
+- If automatic login fails (a changed password, for example), neko shows its login form; nekodesk tries again at most
+  once a minute.
 - Reconnecting reloads the page, which leaves fullscreen. If you press Disconnect in the moments when neko is itself
   between retries, nekodesk may reconnect anyway.
 - macOS only.
@@ -124,11 +136,12 @@ cd src-tauri && cargo test
 
 | Path | What it is |
 |---|---|
-| `src/` | Connect page (plain HTML, CSS and JavaScript, no build step) |
+| `src/` | Server list and editor (plain HTML, CSS and JavaScript, no build step) |
 | `src-tauri/src/lib.rs` | Window, menu, navigation and permissions |
-| `src-tauri/src/server.rs` | Address handling, reachability check, saved config |
+| `src-tauri/src/server.rs` | Server list, address handling, reachability check, saved config |
 | `src-tauri/src/clipboard.rs`, `clipboard.js` | Clipboard bridge |
 | `src-tauri/src/stream.js` | Video pause, statistics and reconnecting, injected into neko's page |
+| `src-tauri/src/login.js`, `keychain.rs` | Automatic login and the Keychain |
 
 ## License
 

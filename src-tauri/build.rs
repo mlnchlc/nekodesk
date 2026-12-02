@@ -3,9 +3,11 @@ fn main() {
     // capability grants it. Local page: capabilities/default.json. neko server: lib.rs.
     let attributes = tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
-            "get_server",
+            "list_servers",
+            "save_server",
+            "remove_server",
             "connect",
-            "forget_server",
+            "saved_login",
             "clipboard_read",
             "clipboard_write",
         ]),

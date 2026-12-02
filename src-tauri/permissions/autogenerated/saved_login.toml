@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-saved-login"
+description = "Enables the saved_login command without any pre-configured scope."
+commands.allow = ["saved_login"]
+
+[[permission]]
+identifier = "deny-saved-login"
+description = "Denies the saved_login command without any pre-configured scope."
+commands.deny = ["saved_login"]
