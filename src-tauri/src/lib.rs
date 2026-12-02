@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        mpsc, Mutex,
     },
     thread,
     time::Duration,
@@ -21,7 +21,7 @@ use tauri::{
     webview::{
         Color, DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse,
     },
-    AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_window_state::StateFlags;
@@ -30,6 +30,10 @@ use url::Url;
 const WINDOW: &str = "main";
 const LOCAL_PAGE: &str = "tauri://localhost/index.html";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long quitting waits for the page to close its connection.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Then, for the closing messages to leave.
+const QUIT_FLUSH: Duration = Duration::from_millis(200);
 const STREAM_SCRIPT: &str = include_str!("stream.js");
 const LOGIN_SCRIPT: &str = include_str!("login.js");
 /// Shown until a page has drawn itself, so that the window does not flash white.
@@ -47,6 +51,7 @@ pub(crate) struct AppState {
     arrived: AtomicBool,
     /// Off at every start.
     show_stats: AtomicBool,
+    quitting: AtomicBool,
 }
 
 impl AppState {
@@ -400,6 +405,34 @@ fn start(app: &AppHandle) -> tauri::Result<()> {
     }
 }
 
+/// Lets neko's page close its connection, then quits. Within a second either way: a page that
+/// does not answer only means the server notices a few seconds later.
+fn quit(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.quitting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let window = app.get_webview_window(WINDOW);
+    let on_server = window
+        .as_ref()
+        .is_some_and(|w| w.url().is_ok_and(|page| state.is_server(&page)));
+    let (done, closed) = mpsc::channel();
+    let asked = on_server
+        && window.is_some_and(|w| {
+            w.eval_with_callback("window.__nekodesk?.quit() ?? false", move |_| {
+                let _ = done.send(());
+            })
+            .is_ok()
+        });
+    let app = app.clone();
+    thread::spawn(move || {
+        if asked && closed.recv_timeout(QUIT_TIMEOUT).is_ok() {
+            thread::sleep(QUIT_FLUSH);
+        }
+        app.exit(0);
+    });
+}
+
 /// `query` selects what the local page shows. It is not a fragment, because the page has to load
 /// even when it is already open.
 fn open_local(app: &AppHandle, query: &str) {
@@ -536,7 +569,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
                     &PredefinedMenuItem::hide(app, None)?,
                     &PredefinedMenuItem::hide_others(app, None)?,
                     &sep()?,
-                    &PredefinedMenuItem::quit(app, None)?,
+                    &MenuItem::with_id(app, "quit", "Quit nekodesk", true, Some("CmdOrCtrl+Q"))?,
                 ],
             )?,
             &Submenu::with_items(
@@ -571,6 +604,9 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 fn on_menu(app: &AppHandle, id: &str) {
+    if id == "quit" {
+        return quit(app);
+    }
     let Some(window) = app.get_webview_window(WINDOW) else {
         return;
     };
@@ -620,6 +656,13 @@ pub fn run() {
         .manage(AppState::default())
         .menu(build_menu)
         .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
+        // closing the window quits, so it gets the same clean disconnect
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                quit(window.app_handle());
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             list_servers,
             save_server,

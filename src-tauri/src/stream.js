@@ -17,6 +17,7 @@
   const settings = { pause: false, stats: false }
   let socket = null
   let peer = null
+  const peers = new Set() // not yet closed
 
   // the constructors stay themselves (instanceof, constants, subclasses); we only see new instances
   const watch = (name, seen) => {
@@ -63,10 +64,12 @@
   })
 
   watch('RTCPeerConnection', (pc) => {
+    peers.add(pc)
     pc.addEventListener('track', (e) => {
       if (e.track.kind === 'video') peer = pc
     })
     pc.addEventListener('connectionstatechange', () => {
+      if (pc.connectionState === 'closed') peers.delete(pc)
       if (pc.connectionState !== 'connected') return
       // the server starts every new peer with the video on
       paused = false
@@ -271,6 +274,23 @@
         if (settings.stats === !!stats) return
         settings.stats = !!stats
         updateStats()
+      },
+      // The app is quitting: close cleanly, so that the server stops streaming and frees control
+      // at once, instead of waiting a few seconds for a client that might come back.
+      quit() {
+        for (const pc of peers) {
+          try {
+            pc.close()
+          } catch {}
+        }
+        peers.clear()
+        if (socket && socket.readyState < 2) {
+          ended = true
+          try {
+            socket.close(1000, 'quit')
+          } catch {}
+        }
+        return true
       },
     }),
   })

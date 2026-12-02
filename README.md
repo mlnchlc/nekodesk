@@ -23,6 +23,8 @@ is bundled.
 - **Tells you when the server is down**, with retry, instead of a blank window.
 - **Reconnects after sleep or a long network drop**, when neko itself has stopped trying.
 - **Pauses the video, not the audio, while out of sight**, to save power.
+- **Disconnects cleanly when you quit** (Cmd+Q or closing the window), so the server stops streaming and frees
+  control at once rather than waiting a few seconds for you to come back.
 - **Stream statistics**, to see where a delay comes from.
 - **Leaves Cmd+W and Cmd+R to the remote desktop**, with no menu shortcuts on them.
 - **Fullscreen, microphone and file downloads** through neko's own interface.
@@ -128,6 +130,8 @@ issue.
   once a minute.
 - Reconnecting reloads the page, which leaves fullscreen. If you press Disconnect in the moments when neko is itself
   between retries, nekodesk may reconnect anyway.
+- Quitting from the Dock, or logging out or shutting down, skips the clean disconnect; the server then stops
+  streaming about 5 seconds later.
 - macOS only.
 
 ## Development
