@@ -1,5 +1,6 @@
 mod clipboard;
 mod keychain;
+mod links;
 mod screen;
 mod server;
 
@@ -22,8 +23,11 @@ use tauri::{
     webview::{
         Color, DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse,
     },
-    AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
 };
+use tauri_plugin_deep_link::DeepLinkExt;
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_window_state::StateFlags;
 use url::Url;
@@ -53,8 +57,23 @@ pub(crate) struct AppState {
     /// Off at every start.
     show_stats: AtomicBool,
     quitting: AtomicBool,
-    /// What the server's page last said about its screen; reset by every page load.
-    screen: Mutex<screen::Screen>,
+    /// What the server's page last said; reset by every page load.
+    page: Mutex<Page>,
+    /// `nekodesk://` links waiting for a connected page.
+    links: Mutex<Vec<Url>>,
+    last_download: Mutex<Option<PathBuf>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Page {
+    /// The page has reported, so it is neko and connected.
+    live: bool,
+    screen: screen::Screen,
+    /// The space the picture has, in points.
+    area: Option<screen::Area>,
+    /// We have control of the remote desktop.
+    host: bool,
+    muted: bool,
 }
 
 impl AppState {
@@ -285,21 +304,31 @@ fn saved_login(window: WebviewWindow, state: State<'_, AppState>) -> Result<Opti
     }))
 }
 
-/// Neko's page reports the remote screen sizes for the Resolution menu.
+/// Neko's page reports its screen, whether we have control, and its sound, for the menus.
 #[tauri::command]
-fn screen_changed(
+fn page_state(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
     report: screen::Report,
 ) -> Result<(), String> {
     clipboard::check_origin(&window, &state)?;
-    let screen = screen::choose(report);
-    let mut last = state.screen.lock().unwrap();
-    if *last != screen {
-        *last = screen;
-        drop(last);
+    let page = Page {
+        live: true,
+        area: report.area,
+        host: report.host,
+        muted: report.muted,
+        screen: screen::choose(report),
+    };
+    let old = std::mem::replace(&mut *state.page.lock().unwrap(), page.clone());
+    if old.screen != page.screen {
         refresh_resolution_menu(&app);
+    }
+    if (old.live, old.host, old.muted) != (page.live, page.host, page.muted) {
+        refresh_page_items(&app);
+    }
+    if !old.live {
+        send_links(&app);
     }
     Ok(())
 }
@@ -324,7 +353,7 @@ fn grant_server_commands(app: &AppHandle, state: &AppState, url: &Url) -> tauri:
             .permission("allow-clipboard-read")
             .permission("allow-clipboard-write")
             .permission("allow-saved-login")
-            .permission("allow-screen-changed"),
+            .permission("allow-page-state"),
     )?;
     granted.insert(origin);
     Ok(())
@@ -417,9 +446,9 @@ fn start(app: &AppHandle) -> tauri::Result<()> {
             eprintln!("{e}");
         }
     }
-    app.state::<MenuItems>()
-        .pause
-        .set_checked(config.pause_when_hidden)?;
+    let items = app.state::<MenuItems>();
+    items.pause.set_checked(config.pause_when_hidden)?;
+    items.float.set_checked(config.float_on_top)?;
     refresh_servers_menu(app);
 
     match config.current() {
@@ -474,6 +503,7 @@ fn build_window(app: &AppHandle, url: WebviewUrl, title: &str) -> tauri::Result<
         .inner_size(1280.0, 800.0)
         .min_inner_size(480.0, 320.0)
         .background_color(BACKGROUND)
+        .always_on_top(app.state::<AppState>().config.lock().unwrap().float_on_top)
         .initialization_script(clipboard::SCRIPT)
         .initialization_script(STREAM_SCRIPT)
         .initialization_script(LOGIN_SCRIPT)
@@ -484,8 +514,9 @@ fn build_window(app: &AppHandle, url: WebviewUrl, title: &str) -> tauri::Result<
                     state.arrived.store(true, Ordering::Relaxed);
                 }
                 // the new page reports again once it is connected
-                *state.screen.lock().unwrap() = Default::default();
+                *state.page.lock().unwrap() = Page::default();
                 refresh_resolution_menu(window.app_handle());
+                refresh_page_items(window.app_handle());
             }
             PageLoadEvent::Finished => apply_settings(&window),
         })
@@ -509,12 +540,18 @@ fn build_window(app: &AppHandle, url: WebviewUrl, title: &str) -> tauri::Result<
             }
         })
         .on_download(|webview, event| {
-            if let DownloadEvent::Requested { destination, .. } = event {
-                let Ok(dir) = webview.path().download_dir() else {
-                    return false;
-                };
-                let name = destination.file_name().map(PathBuf::from);
-                *destination = free_path(dir, name.unwrap_or_else(|| "download".into()));
+            match event {
+                DownloadEvent::Requested { destination, .. } => {
+                    let Ok(dir) = webview.path().download_dir() else {
+                        return false;
+                    };
+                    let name = destination.file_name().map(PathBuf::from);
+                    *destination = free_path(dir, name.unwrap_or_else(|| "download".into()));
+                }
+                DownloadEvent::Finished { path, success, .. } => {
+                    download_finished(webview.app_handle(), path, success)
+                }
+                _ => {}
             }
             true
         })
@@ -543,6 +580,12 @@ struct MenuItems {
     resolution: Submenu<tauri::Wry>,
     pause: CheckMenuItem<tauri::Wry>,
     stats: CheckMenuItem<tauri::Wry>,
+    mute: CheckMenuItem<tauri::Wry>,
+    float: CheckMenuItem<tauri::Wry>,
+    /// Greyed out unless we have control of the remote desktop.
+    needs_control: Vec<MenuItem<tauri::Wry>>,
+    /// Greyed out unless neko's page is connected.
+    needs_page: Vec<MenuItem<tauri::Wry>>,
 }
 
 /// One item per saved server, the current one ticked, then Add and Manage.
@@ -578,7 +621,7 @@ fn refresh_resolution_menu(app: &AppHandle) {
         for item in menu.items()? {
             menu.remove(&item)?;
         }
-        let screen = app.state::<AppState>().screen.lock().unwrap().clone();
+        let screen = app.state::<AppState>().page.lock().unwrap().screen.clone();
         let note = |text: &str| MenuItem::new(app, text, false, None::<&str>);
         if screen.sizes.is_empty() {
             match screen.current {
@@ -614,22 +657,74 @@ fn refresh_resolution_menu(app: &AppHandle) {
     }
 }
 
+/// Browser menu items that press keys in the remote browser: (action, title, Mac shortcut). A
+/// `None` marks a separator. The keys themselves are in stream.js.
+const BROWSER_ACTIONS: [Option<(&str, &str, Option<&str>)>; 15] = [
+    Some(("back", "Back", Some("CmdOrCtrl+["))),
+    Some(("forward", "Forward", Some("CmdOrCtrl+]"))),
+    // no shortcut: Cmd+R already reaches the remote browser
+    Some(("reload", "Reload Page", None)),
+    None,
+    Some(("new-tab", "New Tab", None)),
+    Some(("close-tab", "Close Tab", None)),
+    Some(("reopen-tab", "Reopen Closed Tab", None)),
+    Some(("next-tab", "Next Tab", None)),
+    Some(("previous-tab", "Previous Tab", None)),
+    None,
+    Some(("find", "Find…", None)),
+    None,
+    Some(("zoom-in", "Zoom In", None)),
+    Some(("zoom-out", "Zoom Out", None)),
+    Some(("zoom-reset", "Actual Size", None)),
+];
+
 /// The default menu minus Close Window, so that Cmd+W can reach the remote desktop.
 fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let sep = || PredefinedMenuItem::separator(app);
+    let item = |id: &str, text: &str, key: Option<&str>| MenuItem::with_id(app, id, text, false, key);
+    let check = |id, text, on| CheckMenuItem::with_id(app, id, text, true, on, None::<&str>);
     let servers = Submenu::with_id(app, "servers", "Servers", true)?;
     // no shortcut: Cmd+R belongs to the remote desktop
     let reload = MenuItem::with_id(app, "reload", "Reload", true, None::<&str>)?;
-    let check = |id, text, on| CheckMenuItem::with_id(app, id, text, true, on, None::<&str>);
     let pause = check("pause", "Pause Video When Hidden", true)?;
     let stats = check("stats", "Stream Statistics", false)?;
+    let mute = CheckMenuItem::with_id(app, "mute", "Mute", false, false, None::<&str>)?;
+    let pip = item("pip", "Picture in Picture", None)?;
+    let float = check("float", "Float on Top", false)?;
+    let fit = item("fit-window", "Fit Window to Remote Screen", None)?;
     let resolution = Submenu::with_id(app, "resolution", "Resolution", true)?;
     resolution.append(&MenuItem::new(app, "Not connected", false, None::<&str>)?)?;
+
+    let browser = Submenu::with_id(app, "browser", "Browser", true)?;
+    let address = item("open-address", "Open Address…", Some("CmdOrCtrl+Shift+L"))?;
+    let on_mac = item("open-on-mac", "Open Remote Page on This Mac", None)?;
+    let downloads = MenuItem::with_id(app, "downloads", "Show Downloads in Finder", true, None::<&str>)?;
+    browser.append(&address)?;
+    browser.append(&sep()?)?;
+    let mut needs_control = vec![on_mac.clone()];
+    for entry in BROWSER_ACTIONS {
+        match entry {
+            Some((action, text, key)) => {
+                let entry = item(&format!("browser:{action}"), text, key)?;
+                browser.append(&entry)?;
+                needs_control.push(entry);
+            }
+            None => browser.append(&sep()?)?,
+        }
+    }
+    browser.append(&sep()?)?;
+    browser.append(&on_mac)?;
+    browser.append(&downloads)?;
+
     app.manage(MenuItems {
         servers: servers.clone(),
         resolution: resolution.clone(),
         pause: pause.clone(),
         stats: stats.clone(),
+        mute: mute.clone(),
+        float: float.clone(),
+        needs_control,
+        needs_page: vec![address, pip.clone(), fit.clone()],
     });
     Menu::with_items(
         app,
@@ -671,18 +766,186 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
                     &sep()?,
                     &resolution,
                     &sep()?,
+                    &mute,
+                    &pip,
+                    &sep()?,
                     &pause,
                     &stats,
                 ],
             )?,
+            &browser,
             &servers,
+            &Submenu::with_items(
+                app,
+                "Window",
+                true,
+                &[
+                    &PredefinedMenuItem::minimize(app, None)?,
+                    &PredefinedMenuItem::maximize(app, None)?,
+                    &sep()?,
+                    &float,
+                    &fit,
+                ],
+            )?,
         ],
     )
 }
 
+/// Greys out what the page cannot do now, and ticks Mute as neko has it.
+fn refresh_page_items(app: &AppHandle) {
+    let page = app.state::<AppState>().page.lock().unwrap().clone();
+    let items = app.state::<MenuItems>();
+    let set = || -> tauri::Result<()> {
+        for item in &items.needs_control {
+            item.set_enabled(page.host)?;
+        }
+        for item in &items.needs_page {
+            item.set_enabled(page.live)?;
+        }
+        items.mute.set_enabled(page.live)?;
+        items.mute.set_checked(page.muted)
+    };
+    if let Err(e) = set() {
+        eprintln!("could not update the menus: {e}");
+    }
+}
+
+/// Runs `script` in neko's page, if the window is on the current server.
+fn on_page(app: &AppHandle, script: &str) {
+    let Some(window) = app.get_webview_window(WINDOW) else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    if window.url().is_ok_and(|page| state.is_server(&page)) {
+        let _ = window.eval(script);
+    }
+}
+
+/// At most this many `nekodesk://` links wait for the page.
+const MAX_WAITING_LINKS: usize = 10;
+
+/// `nekodesk://` links from other apps.
+fn receive_links(app: &AppHandle, urls: Vec<Url>) {
+    let targets: Vec<Url> = urls.iter().filter_map(links::target).collect();
+    if targets.is_empty() {
+        return;
+    }
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    let state = app.state::<AppState>();
+    {
+        let mut waiting = state.links.lock().unwrap();
+        waiting.extend(targets);
+        let extra = waiting.len().saturating_sub(MAX_WAITING_LINKS);
+        waiting.drain(..extra);
+    }
+    if state.page.lock().unwrap().live {
+        send_links(app);
+    }
+}
+
+fn send_links(app: &AppHandle) {
+    let links = std::mem::take(&mut *app.state::<AppState>().links.lock().unwrap());
+    for link in links {
+        // a JSON string is a JavaScript string
+        let text = serde_json::to_string(link.as_str()).expect("a string serializes");
+        on_page(app, &format!("window.__nekodesk?.open({text}, true)"));
+    }
+}
+
+fn download_finished(app: &AppHandle, path: Option<PathBuf>, success: bool) {
+    let name = path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "A file".into());
+    if success {
+        *app.state::<AppState>().last_download.lock().unwrap() = path;
+    }
+    let title = if success { "Downloaded" } else { "Download failed" };
+    if let Err(e) = app.notification().builder().title(title).body(name).show() {
+        eprintln!("could not show a notification: {e}");
+    }
+}
+
+/// The last download selected in Finder, or else the Downloads folder.
+fn show_downloads(app: &AppHandle) {
+    let last = app.state::<AppState>().last_download.lock().unwrap().clone();
+    let result = match last.filter(|p| p.exists()) {
+        Some(path) => app.opener().reveal_item_in_dir(path),
+        None => match app.path().download_dir() {
+            Ok(dir) => app.opener().open_path(dir.to_string_lossy(), None::<&str>),
+            Err(e) => return eprintln!("no Downloads folder: {e}"),
+        },
+    };
+    if let Err(e) = result {
+        eprintln!("could not show the downloads: {e}");
+    }
+}
+
+/// Sizes the window so that the remote screen shows one pixel per point, within the screen it is on.
+fn fit_window(app: &AppHandle) -> tauri::Result<()> {
+    let Some(window) = app.get_webview_window(WINDOW) else {
+        return Ok(());
+    };
+    let page = app.state::<AppState>().page.lock().unwrap().clone();
+    let (Some(size), Some(area)) = (page.screen.current, page.area) else {
+        return Ok(());
+    };
+    if window.is_fullscreen()? {
+        return Ok(());
+    }
+    if window.is_maximized()? {
+        window.unmaximize()?;
+    }
+    let scale = window.scale_factor()?;
+    let inner = window.inner_size()?.to_logical::<f64>(scale);
+    let outer = window.outer_size()?.to_logical::<f64>(scale);
+    let (frame_w, frame_h) = (outer.width - inner.width, outer.height - inner.height);
+    let monitor = window.current_monitor()?;
+    let work = monitor.as_ref().map(|m| {
+        let rect = m.work_area();
+        (
+            rect.position.to_logical::<f64>(m.scale_factor()),
+            rect.size.to_logical::<f64>(m.scale_factor()),
+        )
+    });
+    let limit = match work {
+        Some((_, size)) => screen::Area {
+            width: size.width - frame_w,
+            height: size.height - frame_h,
+        },
+        None => screen::Area {
+            width: 100_000.0,
+            height: 100_000.0,
+        },
+    };
+    let current = screen::Area {
+        width: inner.width,
+        height: inner.height,
+    };
+    let new = screen::window_for(size, current, area, limit);
+    window.set_size(LogicalSize::new(new.width, new.height))?;
+    // a window that grew past the edge of the screen comes back onto it
+    if let Some((origin, room)) = work {
+        let at = window.outer_position()?.to_logical::<f64>(scale);
+        let x = at.x.min(origin.x + room.width - (new.width + frame_w)).max(origin.x);
+        let y = at.y.min(origin.y + room.height - (new.height + frame_h)).max(origin.y);
+        if (x, y) != (at.x, at.y) {
+            window.set_position(LogicalPosition::new(x, y))?;
+        }
+    }
+    Ok(())
+}
+
 fn on_menu(app: &AppHandle, id: &str) {
-    if id == "quit" {
-        return quit(app);
+    match id {
+        "quit" => return quit(app),
+        "downloads" => return show_downloads(app),
+        _ => {}
     }
     let Some(window) = app.get_webview_window(WINDOW) else {
         return;
@@ -715,13 +978,47 @@ fn on_menu(app: &AppHandle, id: &str) {
         _ if id.starts_with("screen:") => {
             // the tick follows what neko reports back, not the click
             refresh_resolution_menu(app);
-            let size = screen::Size::from_id(id).filter(|s| state.screen.lock().unwrap().offers(s));
-            let on_server = window.url().is_ok_and(|page| state.is_server(&page));
-            if let (Some(size), true) = (size, on_server) {
-                let _ = window.eval(format!(
-                    "window.__nekodesk?.screen({}, {}, {})",
-                    size.width, size.height, size.rate
-                ));
+            let size = screen::Size::from_id(id)
+                .filter(|s| state.page.lock().unwrap().screen.offers(s));
+            if let Some(size) = size {
+                on_page(
+                    app,
+                    &format!(
+                        "window.__nekodesk?.screen({}, {}, {})",
+                        size.width, size.height, size.rate
+                    ),
+                );
+            }
+        }
+        _ if id.starts_with("browser:") => {
+            let action = &id["browser:".len()..];
+            // only names from the fixed list reach the page
+            let known = BROWSER_ACTIONS.iter().flatten().any(|(name, ..)| *name == action);
+            if known {
+                on_page(app, &format!("window.__nekodesk?.action({action:?})"));
+            }
+        }
+        "open-address" => on_page(app, "window.__nekodesk?.address()"),
+        "open-on-mac" => on_page(app, "window.__nekodesk?.openOnMac()"),
+        "pip" => on_page(app, "window.__nekodesk?.pip()"),
+        "mute" => {
+            // the tick follows what the page reports back
+            let on = items.mute.is_checked().unwrap_or(false);
+            let _ = items.mute.set_checked(state.page.lock().unwrap().muted);
+            on_page(app, &format!("window.__nekodesk?.mute({on})"));
+        }
+        "float" => {
+            let on = items.float.is_checked().unwrap_or(false);
+            if let Err(e) = window.set_always_on_top(on) {
+                eprintln!("could not keep the window on top: {e}");
+            }
+            if let Err(e) = update(app, |config| config.float_on_top = on) {
+                eprintln!("{e}");
+            }
+        }
+        "fit-window" => {
+            if let Err(e) = fit_window(app) {
+                eprintln!("could not resize the window: {e}");
             }
         }
         "stats" => {
@@ -736,6 +1033,8 @@ fn on_menu(app: &AppHandle, id: &str) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_window_state::Builder::new()
@@ -760,9 +1059,19 @@ pub fn run() {
             saved_login,
             clipboard::clipboard_read,
             clipboard::clipboard_write,
-            screen_changed,
+            page_state,
         ])
-        .setup(|app| Ok(start(app.handle())?))
+        .setup(|app| {
+            start(app.handle())?;
+            let handle = app.handle().clone();
+            app.deep_link()
+                .on_open_url(move |event| receive_links(&handle, event.urls()));
+            // the link that launched the app
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                receive_links(app.handle(), urls);
+            }
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error while running nekodesk");
 }

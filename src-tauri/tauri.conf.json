@@ -11,6 +11,11 @@
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost"
     }
   },
+  "plugins": {
+    "deep-link": {
+      "desktop": { "schemes": ["nekodesk"] }
+    }
+  },
   "bundle": {
     "active": true,
     "targets": ["app", "dmg"],

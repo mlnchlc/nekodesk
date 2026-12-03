@@ -57,8 +57,8 @@ impl Size {
     }
 }
 
-/// The space the picture has in the page, in CSS pixels (macOS points).
-#[derive(Debug, Clone, Copy, Deserialize)]
+/// The space the picture has in the page, in CSS pixels (macOS points). Also a window size.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct Area {
     pub width: f64,
     pub height: f64,
@@ -70,6 +70,12 @@ pub struct Report {
     /// None for anyone but an admin.
     pub sizes: Option<Vec<Size>>,
     pub area: Option<Area>,
+    /// We have control of the remote desktop.
+    #[serde(default)]
+    pub host: bool,
+    /// neko's sound is muted.
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -141,6 +147,23 @@ fn fit(sizes: &[Size], area: Area, current: Option<Size>) -> Option<Size> {
     Some(Size { rate, ..*size })
 }
 
+/// The window size, in points, at which `screen` shows one remote pixel per point: the picture
+/// area grows to the screen and neko's own panels (`inner` minus `area`) stay as they are. Scaled
+/// down with its shape kept when that would not fit in `limit`.
+pub fn window_for(screen: Size, inner: Area, area: Area, limit: Area) -> Area {
+    let panels_w = (inner.width - area.width).max(0.0);
+    let panels_h = (inner.height - area.height).max(0.0);
+    let (w, h) = (f64::from(screen.width), f64::from(screen.height));
+    let scale = ((limit.width - panels_w) / w)
+        .min((limit.height - panels_h) / h)
+        .min(1.0)
+        .max(0.1);
+    Area {
+        width: (w * scale + panels_w).round(),
+        height: (h * scale + panels_h).round(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +178,8 @@ mod tests {
 
     fn report(current: Option<Size>, sizes: &[Size], area: (f64, f64)) -> Report {
         Report {
+            host: false,
+            muted: false,
             current,
             sizes: Some(sizes.to_vec()),
             area: Some(Area {
@@ -220,6 +245,8 @@ mod tests {
     #[test]
     fn non_admins_get_no_choices() {
         let screen = choose(Report {
+            host: false,
+            muted: false,
             current: Some(s(1280, 720, 30)),
             sizes: None,
             area: Some(Area {
@@ -239,6 +266,32 @@ mod tests {
         assert_eq!(screen.sizes, vec![s(800, 600, 30)]);
         assert_eq!(screen.current, None);
         assert_eq!(screen.fit, None);
+    }
+
+    fn a(width: f64, height: f64) -> Area {
+        Area { width, height }
+    }
+
+    #[test]
+    fn window_for_keeps_neko_panels_and_shows_one_pixel_per_point() {
+        let big = a(5000.0, 3000.0);
+        let window = window_for(s(1280, 720, 30), a(1000.0, 700.0), a(1000.0, 640.0), big);
+        assert_eq!(window, a(1280.0, 780.0));
+    }
+
+    #[test]
+    fn window_for_shrinks_to_the_screen_keeping_shape() {
+        let window = window_for(s(3840, 2160, 30), a(1000.0, 700.0), a(1000.0, 640.0), a(1920.0, 1140.0));
+        // the picture gets 1920 x 1080 of the 1920 x 1080 left after the 60 point panel
+        assert_eq!(window, a(1920.0, 1140.0));
+        let window = window_for(s(3840, 2400, 30), a(800.0, 600.0), a(800.0, 600.0), a(1000.0, 1000.0));
+        assert_eq!(window, a(1000.0, 625.0));
+    }
+
+    #[test]
+    fn reports_without_host_or_muted_still_load() {
+        let r: Report = serde_json::from_str(r#"{"current":null,"sizes":null,"area":null}"#).unwrap();
+        assert!(!r.host && !r.muted);
     }
 
     #[test]

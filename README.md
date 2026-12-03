@@ -19,6 +19,13 @@ is bundled.
   kept in your Mac's Keychain.
 - **Keeps control of the remote desktop across logins:** if you had control, it takes it again when you reconnect,
   unless someone else has it.
+- **Drives the remote browser** from a **Browser** menu: back and forward (Cmd+[ and Cmd+]), tabs, find and zoom.
+- **Sends links to the remote browser:** type one with **Open Address…** (Cmd+Shift+L), drag one onto the window, or
+  send one from Safari or any app with a `nekodesk://` link. **Open Remote Page on This Mac** brings the remote page
+  back to your own browser.
+- **Mute, Picture in Picture and Float on Top**, and a window that resizes to show the remote screen one pixel per
+  point.
+- **Download notifications** for files from neko's file transfer, with **Show Downloads in Finder**.
 - **Clipboard sync** in both directions, including on plain-http servers.
 - **Tells you when the server is down**, with retry, instead of a blank window.
 - **Reconnects after sleep or a long network drop**, when neko itself has stopped trying.
@@ -84,8 +91,32 @@ The app is signed ad hoc and not notarised, so on a Mac other than the one that 
 | Keep the video running while out of sight | Untick **View → Pause Video When Hidden** |
 | See codec, frame rate and delays | **View → Stream Statistics** |
 | Change the remote screen size | **View → Resolution** (neko admins only) |
+| Open a page in a new remote tab | **Browser → Open Address…** (Cmd+Shift+L), or drag a link onto the window |
+| Go back or forward in the remote browser | Cmd+[ and Cmd+], or the **Browser** menu |
+| Open the remote page in your Mac's browser | **Browser → Open Remote Page on This Mac** |
+| Mute, or watch in picture in picture | **View → Mute**, **View → Picture in Picture** |
+| Keep the window above others | **Window → Float on Top** |
+| Size the window to the remote screen | **Window → Fit Window to Remote Screen** |
+| Find downloaded files | **Browser → Show Downloads in Finder** |
 
 Downloads go to your Downloads folder. Links that open a new window use your default browser.
+
+The **Browser** menu works while you have control of the remote desktop, and is greyed out otherwise. Its keys suit
+Chrome and Firefox, the browsers neko usually runs. Cmd+T, Cmd+L, Cmd+W and Cmd+F already reach the remote browser
+directly: neko turns Cmd into Ctrl on a Mac. The menu also works when neko doesn't have the keyboard.
+
+### Sending links from other apps
+
+nekodesk opens `nekodesk://open?url=<address>` links in a new remote tab, bringing its window to the front. To send
+the page you are on in Safari, add a bookmark with this as its address:
+
+```
+javascript:location.href='nekodesk://open?url='+encodeURIComponent(location.href)
+```
+
+Safari asks once whether the page may open nekodesk. Link routers such as Finicky can rewrite chosen sites to
+`nekodesk://open?url=…`, so that those always open remotely. A link that arrives before you have control waits a minute
+for you to take it.
 
 In **View → Resolution**, **Fit Window** is the largest size whose pixels fit in the space neko gives the picture,
 counted in points, so the remote desktop looks the size of your own and no pixels are streamed only to be scaled away.
@@ -118,6 +149,10 @@ Only connect to servers you trust. A neko page in nekodesk gets a little more ac
 - **Saved passwords** are in the Keychain (service `nekodesk`, account the server's address). nekodesk gives a
   password only to the page of the server it belongs to, which needs it to log in, and only when that server is the
   one open. Over plain http it is sent unencrypted, as when you type it into neko.
+- **Opening links goes through the remote clipboard**, so it replaces what was there. Only http and https
+  addresses are opened, and only while you have control.
+- **Any app or web page can send a `nekodesk://` link**, which can only open an http or https page in a new remote
+  tab. Browsers ask before opening it.
 - **Addresses with `?usr=…&pwd=…`**, typed in or saved by version 0.1, have the password moved into the Keychain
   and taken out of the address. The server list in
   `~/Library/Application Support/io.github.nekodesk.client/config.json` holds no passwords.
@@ -127,11 +162,18 @@ issue.
 
 ## Known limits
 
-- System shortcuts such as Cmd+Tab, Cmd+Space and Cmd+Q stay on the Mac.
+- System shortcuts such as Cmd+Tab, Cmd+Space and Cmd+Q stay on the Mac, as do nekodesk's own: Cmd+[, Cmd+],
+  Cmd+Shift+L, Cmd+M and Cmd+,.
 - The microphone needs https. A self-signed certificate must be trusted in Keychain first.
 - Clipboard sync needs the exact address you entered. It stops after a redirect to another one (such as http to
   https), and doesn't work with a bare IPv6 address.
-- The video pause, automatic login, keeping control and the Resolution menu need a neko v3 server. Others keep working without them.
+- The video pause, automatic login, keeping control, the Resolution menu and the Browser menu need a neko v3 server.
+- Files the remote browser downloads stay on the remote machine. They reach your Mac only through neko's file
+  transfer, if the server has it on.
+- **Open Remote Page on This Mac** relies on neko sending back the remote clipboard; if it doesn't arrive within
+  2 seconds, nekodesk says so.
+- **Picture in Picture** from the menu may be refused by macOS; neko's own picture-in-picture button then works.
+- macOS asks once whether nekodesk may show notifications. Others keep working without them.
 - After each rebuild of the app, macOS asks once whether nekodesk may use its saved passwords, because an ad-hoc
   signed app changes its signature with each build. Choose **Always Allow**.
 - If automatic login fails (a changed password, for example), neko shows its login form; nekodesk tries again at most

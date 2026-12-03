@@ -64,6 +64,8 @@ pub struct Config {
     pub current: Option<String>,
     /// Stop the video, but not the audio, while the window is out of sight.
     pub pause_when_hidden: bool,
+    /// Keep the window above other windows.
+    pub float_on_top: bool,
     /// The single server of version 0.1; moved into `servers` on load.
     #[serde(skip_serializing)]
     server: Option<String>,
@@ -75,6 +77,7 @@ impl Default for Config {
             servers: Vec::new(),
             current: None,
             pause_when_hidden: true,
+            float_on_top: false,
             server: None,
         }
     }
@@ -317,6 +320,7 @@ mod tests {
             ],
             current: Some("https://neko.example/".into()),
             pause_when_hidden: false,
+            float_on_top: true,
             server: None,
         }
     }
@@ -352,6 +356,7 @@ mod tests {
         fs::write(&path, r#"{ "server": "https://neko.example/r/?usr=me&lang=de&pwd=s%26cret" }"#).unwrap();
         let mut config = load(&path);
         assert!(config.pause_when_hidden);
+        assert!(!config.float_on_top);
         let moved = config.migrate();
         assert_eq!(
             moved,

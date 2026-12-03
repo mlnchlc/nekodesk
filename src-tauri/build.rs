@@ -10,7 +10,7 @@ fn main() {
             "saved_login",
             "clipboard_read",
             "clipboard_write",
-            "screen_changed",
+            "page_state",
         ]),
     );
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
