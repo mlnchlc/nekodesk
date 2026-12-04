@@ -32,8 +32,11 @@ is bundled.
 - **Pauses the video, not the audio, while out of sight**, to save power.
 - **Disconnects cleanly when you quit** (Cmd+Q or closing the window), so the server stops streaming and frees
   control at once rather than waiting a few seconds for you to come back.
-- **Resolution menu** for neko admins, with two suggestions: the size that fits the window, which is the lightest
-  on the network and both machines, and the highest quality the server offers.
+- **Resolution menu** for neko admins, grouped by shape with your display's shape first, and two suggestions: the
+  size that fits the window, which is the lightest on the network and both machines, and the highest quality the
+  server offers.
+- **A title bar that blends in:** no title text, and the colour of the top of the remote picture, so the remote
+  browser's tab strip and nekodesk's title bar read as one.
 - **Stream statistics**, to see where a delay comes from.
 - **Leaves Cmd+W and Cmd+R to the remote desktop**, with no menu shortcuts on them.
 - **Fullscreen, microphone and file downloads** through neko's own interface.
@@ -121,7 +124,9 @@ for you to take it.
 In **View → Resolution**, **Fit Window** is the largest size whose pixels fit in the space neko gives the picture,
 counted in points, so the remote desktop looks the size of your own and no pixels are streamed only to be scaled away.
 It follows the window as you resize it or go fullscreen, and keeps the current frame rate where it can.
-**Highest Quality** is the largest size, at its highest frame rate. The size applies to everyone watching the server.
+**Highest Quality** is the largest size, at its highest frame rate. Below them, sizes are grouped by shape (16:10,
+16:9, 4:3 and so on), with the shape of the display the window is on first. The size applies to everyone watching
+the server.
 
 ## If the stream feels slow
 

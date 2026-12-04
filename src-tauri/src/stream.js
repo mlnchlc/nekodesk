@@ -8,6 +8,7 @@
 //  - drive the remote browser for the app's Browser menu: keys, opening links, copying its address
 //    back, and links dragged onto the window
 //  - mute and picture in picture
+//  - tell the app the colour at the top of the page, which its title bar takes on
 // The app turns the first two on with __nekodesk.set(); until then they do nothing. Of what the
 // socket carries, only the session, control, screen and clipboard messages are read. Nothing is
 // sent to the remote desktop unless we have control: asking for it would notify whoever has it.
@@ -207,7 +208,7 @@
     clearTimeout(reportTimer)
     reportTimer = setTimeout(() => {
       if (!invoke || !(me || screen.current)) return
-      const report = { ...screen, area: area(), host, muted: isMuted() }
+      const report = { ...screen, area: area(), host, muted: isMuted(), top: topColor() }
       const json = JSON.stringify(report)
       if (json === reported) return
       reported = json
@@ -216,6 +217,108 @@
   }
 
   window.addEventListener('resize', reportScreen)
+  document.addEventListener('fullscreenchange', reportScreen)
+
+  // ---- title bar colour
+
+  const TOP_EVERY = 2000
+  // smaller changes are compression noise, not a new colour
+  const TOP_NOISE = 6
+
+  let lastTop = null
+  let canvas = null
+
+  // "rgb(1, 2, 3)", "rgba(1, 2, 3, 0.5)" or "color(srgb 0.1 0.2 0.3 / 0.5)"; null if mostly see-through
+  function parseColor(text) {
+    let m = /^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/.exec(text ?? '')
+    let scale = 1
+    if (!m) {
+      m = /^color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+%?))?\s*\)$/.exec(text ?? '')
+      scale = 255
+    }
+    if (!m) return null
+    const alpha = m[4] === undefined ? 1 : m[4].endsWith('%') ? parseFloat(m[4]) / 100 : parseFloat(m[4])
+    if (!(alpha >= 0.5)) return null
+    return [m[1], m[2], m[3]].map((v) => Math.min(255, Math.max(0, Math.round(parseFloat(v) * scale))))
+  }
+
+  function backgroundAt(x, y) {
+    for (let el = document.elementFromPoint(x, y); el; el = el.parentElement) {
+      const color = parseColor(getComputedStyle(el).backgroundColor)
+      if (color) return color
+    }
+    for (const el of [document.body, document.documentElement]) {
+      const color = el && parseColor(getComputedStyle(el).backgroundColor)
+      if (color) return color
+    }
+    return null
+  }
+
+  // the most common colour, so that a window button or a tab does not tint it
+  function commonColor(data) {
+    const buckets = new Map()
+    for (let i = 0; i + 3 < data.length; i += 4) {
+      const key = ((data[i] >> 3) << 10) | ((data[i + 1] >> 3) << 5) | (data[i + 2] >> 3)
+      const b = buckets.get(key) ?? { n: 0, r: 0, g: 0, b: 0 }
+      b.n++
+      b.r += data[i]
+      b.g += data[i + 1]
+      b.b += data[i + 2]
+      buckets.set(key, b)
+    }
+    let best = null
+    for (const b of buckets.values()) if (!best || b.n > best.n) best = b
+    return best && [best.r, best.g, best.b].map((v) => Math.round(v / best.n))
+  }
+
+  function topOfVideo(video) {
+    canvas ??= document.createElement('canvas')
+    canvas.width = 32
+    canvas.height = 2
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
+    const rows = Math.max(1, Math.round(video.videoHeight / 540))
+    ctx.drawImage(video, 0, 0, video.videoWidth, rows, 0, 0, 32, 2)
+    return commonColor(ctx.getImageData(0, 0, 32, 2).data)
+  }
+
+  // whether the remote picture itself, not a bar or a letterbox, reaches the top of the page
+  function pictureAtTop(video, x) {
+    const r = video.getBoundingClientRect()
+    if (!(video.videoWidth > 0 && r.width > 0 && r.top <= 2 && r.left <= x && x <= r.right)) return false
+    let top = r.top
+    if (!['fill', 'cover'].includes(getComputedStyle(video).objectFit)) {
+      const scale = Math.min(r.width / video.videoWidth, r.height / video.videoHeight)
+      top += (r.height - video.videoHeight * scale) / 2
+    }
+    if (top > 2) return false
+    // nothing of neko's own above it, such as a menu bar: what is at the top is the picture, or
+    // an overlay in the same box
+    const hit = document.elementFromPoint(x, 1)
+    const box = video.parentElement
+    return !hit || hit === video || !!box?.contains?.(hit) || !!hit.contains?.(video)
+  }
+
+  function topColor() {
+    let color = null
+    try {
+      const x = window.innerWidth / 2
+      const videos = [...document.querySelectorAll('video')]
+      const size = (v) => {
+        const r = v.getBoundingClientRect()
+        return r.width * r.height
+      }
+      const video = videos.sort((a, b) => size(b) - size(a))[0]
+      color = video && pictureAtTop(video, x) ? topOfVideo(video) : backgroundAt(x, 1)
+    } catch {
+      // a canvas WebKit will not let us read, for one
+      color = null
+    }
+    const near = color && lastTop && color.every((v, i) => Math.abs(v - lastTop[i]) <= TOP_NOISE)
+    if (!near) lastTop = color
+    return lastTop
+  }
+
+  setInterval(() => socket && !document.hidden && reportScreen(), TOP_EVERY)
 
   // ---- remote browser
 

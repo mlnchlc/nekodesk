@@ -23,8 +23,8 @@ use tauri::{
     webview::{
         Color, DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse,
     },
-    AppHandle, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, WindowEvent,
+    AppHandle, LogicalPosition, LogicalSize, Manager, State, Theme, TitleBarStyle, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_notification::NotificationExt;
@@ -62,6 +62,8 @@ pub(crate) struct AppState {
     /// `nekodesk://` links waiting for a connected page.
     links: Mutex<Vec<Url>>,
     last_download: Mutex<Option<PathBuf>>,
+    /// The size of the display the window is on, in points, as the Resolution menu last used it.
+    display: Mutex<Option<(f64, f64)>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -74,6 +76,8 @@ struct Page {
     /// We have control of the remote desktop.
     host: bool,
     muted: bool,
+    /// The colour at the top of the page.
+    top: Option<[u8; 3]>,
 }
 
 impl AppState {
@@ -318,11 +322,16 @@ fn page_state(
         area: report.area,
         host: report.host,
         muted: report.muted,
+        top: report.top,
         screen: screen::choose(report),
     };
     let old = std::mem::replace(&mut *state.page.lock().unwrap(), page.clone());
     if old.screen != page.screen {
         refresh_resolution_menu(&app);
+    }
+    if old.top != page.top {
+        let [r, g, b] = page.top.unwrap_or([BACKGROUND.0, BACKGROUND.1, BACKGROUND.2]);
+        let _ = window.set_background_color(Some(Color(r, g, b, 255)));
     }
     if (old.live, old.host, old.muted) != (page.live, page.host, page.muted) {
         refresh_page_items(&app);
@@ -503,6 +512,8 @@ fn build_window(app: &AppHandle, url: WebviewUrl, title: &str) -> tauri::Result<
         .inner_size(1280.0, 800.0)
         .min_inner_size(480.0, 320.0)
         .background_color(BACKGROUND)
+        .title_bar_style(TitleBarStyle::Transparent)
+        .hidden_title(true)
         .always_on_top(app.state::<AppState>().config.lock().unwrap().float_on_top)
         .initialization_script(clipboard::SCRIPT)
         .initialization_script(STREAM_SCRIPT)
@@ -515,6 +526,8 @@ fn build_window(app: &AppHandle, url: WebviewUrl, title: &str) -> tauri::Result<
                 }
                 // the new page reports again once it is connected
                 *state.page.lock().unwrap() = Page::default();
+                let local = page.url().scheme() == "tauri";
+                let _ = window.set_background_color(Some(title_bar_color(&window, local)));
                 refresh_resolution_menu(window.app_handle());
                 refresh_page_items(window.app_handle());
             }
@@ -615,6 +628,31 @@ fn refresh_servers_menu(app: &AppHandle) {
 
 /// Fit Window and Highest Quality, then every size neko offers with the current one ticked. Only
 /// admins get the list; anyone else sees the current size, greyed out.
+/// The display the window is on, in points.
+fn display_size(app: &AppHandle) -> Option<(f64, f64)> {
+    let monitor = app.get_webview_window(WINDOW)?.current_monitor().ok()??;
+    let size = monitor.size().to_logical::<f64>(monitor.scale_factor());
+    Some((size.width, size.height))
+}
+
+/// The window moved, perhaps to a display of another shape.
+fn display_changed(app: &AppHandle) {
+    let last = *app.state::<AppState>().display.lock().unwrap();
+    if display_size(app) != last {
+        refresh_resolution_menu(app);
+    }
+}
+
+/// The title bar shows the window's background colour. On the local page, that is the page's own
+/// background for the light or dark theme; on neko's, the colour at the top of the page, once it
+/// says (`page_state`).
+fn title_bar_color(window: &WebviewWindow, local: bool) -> Color {
+    match window.theme() {
+        Ok(Theme::Light) if local => Color(0xf4, 0xf4, 0xf6, 255),
+        _ => BACKGROUND,
+    }
+}
+
 fn refresh_resolution_menu(app: &AppHandle) {
     let fill = || -> tauri::Result<()> {
         let menu = &app.state::<MenuItems>().resolution;
@@ -622,6 +660,8 @@ fn refresh_resolution_menu(app: &AppHandle) {
             menu.remove(&item)?;
         }
         let screen = app.state::<AppState>().page.lock().unwrap().screen.clone();
+        let display = display_size(app);
+        *app.state::<AppState>().display.lock().unwrap() = display;
         let note = |text: &str| MenuItem::new(app, text, false, None::<&str>);
         if screen.sizes.is_empty() {
             match screen.current {
@@ -633,6 +673,14 @@ fn refresh_resolution_menu(app: &AppHandle) {
             }
             return Ok(());
         }
+        let heading = |group: &screen::Group| {
+            let text = if group.like_display {
+                format!("{} — like your display", group.name)
+            } else {
+                group.name.clone()
+            };
+            MenuItem::new(app, text, false, None::<&str>)
+        };
         let pick = |text: &str, size: Option<screen::Size>| -> tauri::Result<MenuItem<tauri::Wry>> {
             match size {
                 Some(size) => {
@@ -644,11 +692,14 @@ fn refresh_resolution_menu(app: &AppHandle) {
         };
         menu.append(&pick("Fit Window", screen.fit)?)?;
         menu.append(&pick("Highest Quality", screen.best)?)?;
-        menu.append(&PredefinedMenuItem::separator(app)?)?;
-        for size in &screen.sizes {
-            let on = screen.current == Some(*size);
-            let item = CheckMenuItem::with_id(app, size.id(), size.label(), true, on, None::<&str>)?;
-            menu.append(&item)?;
+        for group in screen::groups(&screen.sizes, display) {
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+            menu.append(&heading(&group)?)?;
+            for size in &group.sizes {
+                let on = screen.current == Some(*size);
+                let item = CheckMenuItem::with_id(app, size.id(), size.label(), true, on, None::<&str>)?;
+                menu.append(&item)?;
+            }
         }
         Ok(())
     };
@@ -1045,11 +1096,22 @@ pub fn run() {
         .menu(build_menu)
         .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
         // closing the window quits, so it gets the same clean disconnect
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 quit(window.app_handle());
             }
+            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                display_changed(window.app_handle())
+            }
+            WindowEvent::ThemeChanged(_) => {
+                if let Some(window) = window.app_handle().get_webview_window(WINDOW) {
+                    if window.url().is_ok_and(|page| page.scheme() == "tauri") {
+                        let _ = window.set_background_color(Some(title_bar_color(&window, true)));
+                    }
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             list_servers,

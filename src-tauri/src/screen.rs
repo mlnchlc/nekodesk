@@ -76,6 +76,9 @@ pub struct Report {
     /// neko's sound is muted.
     #[serde(default)]
     pub muted: bool,
+    /// The colour at the top of the page, for the title bar above it.
+    #[serde(default)]
+    pub top: Option<[u8; 3]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -164,6 +167,104 @@ pub fn window_for(screen: Size, inner: Area, area: Area, limit: Area) -> Area {
     }
 }
 
+/// Common screen shapes, by name and width / height.
+const SHAPES: [(&str, f64); 9] = [
+    ("16:9", 16.0 / 9.0),
+    ("16:10", 1.6),
+    ("4:3", 4.0 / 3.0),
+    ("5:4", 1.25),
+    ("3:2", 1.5),
+    ("5:3", 5.0 / 3.0),
+    ("21:9", 64.0 / 27.0),
+    ("32:9", 32.0 / 9.0),
+    ("1:1", 1.0),
+];
+/// A size this close to a common shape is that shape: 1366 × 768 is 16:9.
+const SAME_SHAPE: f64 = 0.02;
+/// The display's own shape is shown first if a group is this close to it: a MacBook with a notch is
+/// 1.54, which 16:10 (1.6) still is.
+const LIKE_DISPLAY: f64 = 0.05;
+
+fn ratio(width: f64, height: f64) -> f64 {
+    width / height
+}
+
+/// How far apart two shapes are, as a fraction.
+fn apart(a: f64, b: f64) -> f64 {
+    (a / b - 1.0).abs()
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+/// The shape's name and its exact width / height.
+fn shape(size: &Size) -> (String, f64) {
+    let r = ratio(f64::from(size.width), f64::from(size.height));
+    let nearest = SHAPES
+        .iter()
+        .min_by(|a, b| apart(r, a.1).total_cmp(&apart(r, b.1)))
+        .filter(|(_, common)| apart(r, *common) <= SAME_SHAPE);
+    match nearest {
+        Some((name, common)) => (name.to_string(), *common),
+        None => {
+            let d = gcd(size.width, size.height).max(1);
+            (format!("{}:{}", size.width / d, size.height / d), r)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    /// Such as "16:9".
+    pub name: String,
+    /// Shaped like the display the window is on.
+    pub like_display: bool,
+    /// Largest first.
+    pub sizes: Vec<Size>,
+}
+
+/// `sizes`, largest first, grouped by shape: the display's shape first, then the group with the
+/// largest size, and so on. `display` is its width and height.
+pub fn groups(sizes: &[Size], display: Option<(f64, f64)>) -> Vec<Group> {
+    let mut groups: Vec<(Group, f64)> = Vec::new();
+    for size in sizes {
+        let (name, r) = shape(size);
+        match groups.iter_mut().find(|(g, _)| g.name == name) {
+            Some((group, _)) => group.sizes.push(*size),
+            None => groups.push((
+                Group {
+                    name,
+                    like_display: false,
+                    sizes: vec![*size],
+                },
+                r,
+            )),
+        }
+    }
+    // already in order of each group's largest size; the display's shape moves to the front
+    let display = display.filter(|(w, h)| *w > 0.0 && *h > 0.0).map(|(w, h)| ratio(w, h));
+    let like = display.and_then(|d| {
+        groups
+            .iter()
+            .enumerate()
+            .map(|(i, (_, r))| (i, apart(d, *r)))
+            .filter(|(_, off)| *off <= LIKE_DISPLAY)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    });
+    if let Some(i) = like {
+        let (mut group, r) = groups.remove(i);
+        group.like_display = true;
+        groups.insert(0, (group, r));
+    }
+    groups.into_iter().map(|(g, _)| g).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +281,7 @@ mod tests {
         Report {
             host: false,
             muted: false,
+            top: None,
             current,
             sizes: Some(sizes.to_vec()),
             area: Some(Area {
@@ -247,6 +349,7 @@ mod tests {
         let screen = choose(Report {
             host: false,
             muted: false,
+            top: None,
             current: Some(s(1280, 720, 30)),
             sizes: None,
             area: Some(Area {
@@ -292,6 +395,69 @@ mod tests {
     fn reports_without_host_or_muted_still_load() {
         let r: Report = serde_json::from_str(r#"{"current":null,"sizes":null,"area":null}"#).unwrap();
         assert!(!r.host && !r.muted);
+    }
+
+    fn names(groups: &[Group]) -> Vec<(&str, bool, usize)> {
+        groups
+            .iter()
+            .map(|g| (g.name.as_str(), g.like_display, g.sizes.len()))
+            .collect()
+    }
+
+    fn sorted(list: &[Size]) -> Vec<Size> {
+        choose(report(None, list, (1.0, 1.0))).sizes
+    }
+
+    #[test]
+    fn shapes_have_common_names_when_close() {
+        let name = |w, h| shape(&s(w, h, 30)).0;
+        assert_eq!(name(1920, 1080), "16:9");
+        assert_eq!(name(1366, 768), "16:9");
+        assert_eq!(name(1360, 768), "16:9");
+        assert_eq!(name(2560, 1600), "16:10");
+        assert_eq!(name(1024, 768), "4:3");
+        assert_eq!(name(1280, 1024), "5:4");
+        assert_eq!(name(2560, 1080), "21:9");
+        assert_eq!(name(3440, 1440), "21:9");
+        assert_eq!(name(1280, 768), "5:3");
+        assert_eq!(name(1000, 300), "10:3");
+    }
+
+    #[test]
+    fn display_shape_first_then_by_largest_size() {
+        let list = sorted(&[
+            s(3840, 2160, 30),
+            s(1920, 1080, 60),
+            s(2560, 1600, 60),
+            s(1440, 900, 30),
+            s(1024, 768, 60),
+            s(1366, 768, 60),
+        ]);
+        let mac = groups(&list, Some((1512.0, 982.0)));
+        assert_eq!(names(&mac), vec![("16:10", true, 2), ("16:9", false, 3), ("4:3", false, 1)]);
+        assert_eq!(mac[0].sizes, vec![s(2560, 1600, 60), s(1440, 900, 30)]);
+        assert_eq!(mac[1].sizes, vec![s(3840, 2160, 30), s(1920, 1080, 60), s(1366, 768, 60)]);
+        let tv = groups(&list, Some((1920.0, 1080.0)));
+        assert_eq!(names(&tv)[0], ("16:9", true, 3));
+    }
+
+    #[test]
+    fn no_display_or_no_close_shape_keeps_size_order() {
+        let list = sorted(&[s(1024, 768, 60), s(1920, 1080, 60), s(2560, 1600, 60)]);
+        let expected = vec![("16:10", false, 1), ("16:9", false, 1), ("4:3", false, 1)];
+        assert_eq!(names(&groups(&list, None)), expected);
+        assert_eq!(names(&groups(&list, Some((3440.0, 1440.0)))), expected);
+        assert_eq!(names(&groups(&list, Some((0.0, 0.0)))), expected);
+        assert!(groups(&[], Some((1.0, 1.0))).is_empty());
+    }
+
+    #[test]
+    fn reports_carry_the_top_colour() {
+        let r: Report =
+            serde_json::from_str(r#"{"current":null,"sizes":null,"area":null,"top":[1,2,3]}"#).unwrap();
+        assert_eq!(r.top, Some([1, 2, 3]));
+        let bad = r#"{"current":null,"sizes":null,"area":null,"top":[1,2,300]}"#;
+        assert!(serde_json::from_str::<Report>(bad).is_err());
     }
 
     #[test]
