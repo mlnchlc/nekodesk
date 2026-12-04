@@ -6,7 +6,7 @@ use std::{ffi::c_void, ptr::NonNull, thread, time::Duration};
 
 use block2::RcBlock;
 use objc2::{rc::Retained, MainThreadMarker};
-use objc2_app_kit::{NSEvent, NSEventMask};
+use objc2_app_kit::{NSColorSpace, NSEvent, NSEventMask, NSWindow, NSWindowTitleVisibility};
 use objc2_foundation::{NSString, NSUserDefaults};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
@@ -79,9 +79,41 @@ fn act_if_unmoved(app: &AppHandle, label: &str, before: Frame) {
         _ if window.is_maximized().unwrap_or(false) => window.unmaximize(),
         _ => window.maximize(),
     };
-    if let Err(e) = result {
-        eprintln!("could not act on the title bar double-click: {e}");
+    crate::log::line(format!(
+        "title bar: double-click left the window as it was; nekodesk acted for it: {result:?}"
+    ));
+}
+
+/// What AppKit has for the window's title bar, for the log.
+pub fn describe(window: &WebviewWindow) -> String {
+    let Ok(ptr) = window.ns_window() else {
+        return "no window".into();
+    };
+    if MainThreadMarker::new().is_none() {
+        return "(not on the main thread)".into();
     }
+    // SAFETY: Tauri's pointer to the window's NSWindow, which lives as long as `window`.
+    let ns: &NSWindow = unsafe { &*(ptr as *const NSWindow) };
+    let bg = ns
+        .backgroundColor()
+        .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+        .map(|c| {
+            let v = |x: f64| (x * 255.0).round();
+            format!(
+                "rgba({}, {}, {}, {:.2})",
+                v(c.redComponent()),
+                v(c.greenComponent()),
+                v(c.blueComponent()),
+                c.alphaComponent()
+            )
+        })
+        .unwrap_or_else(|| "not an sRGB colour".into());
+    format!(
+        "window background {bg}, title bar transparent: {}, title hidden: {}, double-click setting: {}",
+        ns.titlebarAppearsTransparent(),
+        ns.titleVisibility().0 == NSWindowTitleVisibility::Hidden.0,
+        double_click_action().unwrap_or_else(|| "(not set)".into()),
+    )
 }
 
 /// The system setting for a title bar double-click.

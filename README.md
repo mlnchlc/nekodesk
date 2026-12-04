@@ -185,6 +185,16 @@ Only connect to servers you trust. A neko page in nekodesk gets a little more ac
 To report a vulnerability, please use GitHub's private reporting (the repository's **Security** tab) rather than a public
 issue.
 
+## Logs
+
+nekodesk keeps a short log of what it did, for reporting problems:
+
+```sh
+cat ~/Library/Logs/io.github.nekodesk.client/nekodesk.log
+```
+
+It holds server addresses, but no passwords or page content, and starts afresh once it passes 1 MB.
+
 ## Known limits
 
 - System shortcuts such as Cmd+Tab, Cmd+Space and Cmd+Q stay on the Mac, as do nekodesk's own: Cmd+[, Cmd+],

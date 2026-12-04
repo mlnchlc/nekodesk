@@ -1,6 +1,7 @@
 mod clipboard;
 mod keychain;
 mod links;
+mod log;
 mod room;
 mod screen;
 mod server;
@@ -73,6 +74,8 @@ pub(crate) struct AppState {
     unread: AtomicI64,
     /// Whether each saved server answered when last checked, by `url`.
     online: Mutex<HashMap<String, bool>>,
+    /// How the page last said it found the title bar colour.
+    top_note: Mutex<String>,
     /// Wakes the server check early, after a server is added or changed.
     check_now: Mutex<Option<mpsc::Sender<()>>>,
 }
@@ -337,6 +340,11 @@ fn page_state(
     mut report: screen::Report,
 ) -> Result<(), String> {
     clipboard::check_origin(&window, &state)?;
+    let note = std::mem::take(&mut report.top_note);
+    if *state.top_note.lock().unwrap() != note {
+        log::line(format!("title bar: the page says {note}"));
+        *state.top_note.lock().unwrap() = note;
+    }
     let page = Page {
         live: true,
         area: report.area,
@@ -353,7 +361,7 @@ fn page_state(
     }
     if old.top != page.top {
         let [r, g, b] = page.top.unwrap_or([BACKGROUND.0, BACKGROUND.1, BACKGROUND.2]);
-        let _ = window.set_background_color(Some(Color(r, g, b, 255)));
+        set_title_bar(&window, Color(r, g, b, 255), "the page's top colour");
     }
     if (old.live, old.host, old.muted) != (page.live, page.host, page.muted) {
         refresh_page_items(&app);
@@ -607,7 +615,12 @@ fn build_window(app: &AppHandle, url: WebviewUrl, title: &str) -> tauri::Result<
                 // the new page reports again once it is connected
                 *state.page.lock().unwrap() = Page::default();
                 let local = page.url().scheme() == "tauri";
-                let _ = window.set_background_color(Some(title_bar_color(&window, local)));
+                log::line(format!(
+                    "page load: {}://{}",
+                    page.url().scheme(),
+                    page.url().host_str().unwrap_or_default()
+                ));
+                set_title_bar(&window, title_bar_color(&window, local), "a page started loading");
                 refresh_resolution_menu(window.app_handle());
                 refresh_page_items(window.app_handle());
                 refresh_room_menu(window.app_handle());
@@ -794,6 +807,25 @@ fn title_bar_color(window: &WebviewWindow, local: bool) -> Color {
 
 /// Fit Window and Highest Quality, then every size neko offers with the current one ticked. Only
 /// admins get the list; anyone else sees the current size, greyed out.
+/// The title bar shows the window's background colour.
+fn set_title_bar(window: &WebviewWindow, color: Color, why: &str) {
+    let result = window.set_background_color(Some(color));
+    #[cfg(target_os = "macos")]
+    let now = title_bar::describe(window);
+    #[cfg(not(target_os = "macos"))]
+    let now = String::new();
+    log::line(format!(
+        "title bar: set to rgb({}, {}, {}) because {why}: {}; {now}",
+        color.0,
+        color.1,
+        color.2,
+        match result {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("failed: {e}"),
+        }
+    ));
+}
+
 fn refresh_resolution_menu(app: &AppHandle) {
     let fill = || -> tauri::Result<()> {
         let menu = &app.state::<MenuItems>().resolution;
@@ -1370,7 +1402,7 @@ pub fn run() {
             WindowEvent::ThemeChanged(_) => {
                 if let Some(window) = window.app_handle().get_webview_window(WINDOW) {
                     if window.url().is_ok_and(|page| page.scheme() == "tauri") {
-                        let _ = window.set_background_color(Some(title_bar_color(&window, true)));
+                        set_title_bar(&window, title_bar_color(&window, true), "the theme changed");
                     }
                 }
             }
@@ -1388,6 +1420,7 @@ pub fn run() {
             page_event,
         ])
         .setup(|app| {
+            log::init(app.handle());
             start(app.handle())?;
             watch_servers(app.handle());
             #[cfg(target_os = "macos")]

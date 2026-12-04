@@ -240,6 +240,7 @@
         host,
         muted: isMuted(),
         top: topColor(),
+        top_note: topNote,
         people: peopleList(),
         files: filesReport(),
       }
@@ -346,37 +347,57 @@
     return [...document.querySelectorAll('video')].sort((a, b) => size(b) - size(a))[0] ?? null
   }
 
-  // whether the remote picture itself, not a bar or a letterbox, reaches the top of the page
+  const describe = (el) =>
+    el ? (el.tagName ?? '?').toLowerCase() + (el.id ? '#' + el.id : '') + (typeof el.className === 'string' && el.className ? '.' + el.className.trim().split(/\s+/).join('.') : '') : 'nothing'
+  const fmt = (r) => `${Math.round(r.left)},${Math.round(r.top)} ${Math.round(r.width)}×${Math.round(r.height)}`
+
+  // whether the remote picture itself, not a bar or a letterbox, reaches the top of the page:
+  // '' if it does, else why not
   function pictureAtTop(video, x) {
     const r = video.getBoundingClientRect()
-    if (!(r.top <= 2 && r.left <= x && x <= r.right)) return false
+    if (!(r.top <= 2 && r.left <= x && x <= r.right)) return `the video is at ${fmt(r)}, not at the top`
     const picture = pictureRect(video)
-    if (!picture || picture.top > 2) return false
+    if (!picture) return `the video has no picture yet (${video.videoWidth}×${video.videoHeight})`
+    if (picture.top > 2) return `the picture starts ${Math.round(picture.top)} px down, letterboxed`
     // nothing of neko's own that can be seen lies over it, such as a menu bar; neko's see-through
     // layers for the mouse and keyboard do not count
     for (const el of stackAt(x, 1)) {
-      if (el === video || el.contains?.(video)) return true
-      if (parseColor(getComputedStyle(el).backgroundColor)) return false
+      if (el === video || el.contains?.(video)) return ''
+      const bg = getComputedStyle(el).backgroundColor
+      if (parseColor(bg)) return `${describe(el)} (${bg}) covers the picture`
     }
-    return true
+    return ''
   }
+
+  let topNote = '' // how the colour was found, for the app's log
 
   function topColor() {
     let color = null
+    const notes = []
     try {
       const x = window.innerWidth / 2
       const video = mainVideo()
-      if (video && pictureAtTop(video, x)) {
+      const why = video ? pictureAtTop(video, x) : 'there is no video'
+      if (!why) {
         try {
           color = topOfVideo(video)
-        } catch {
+          // not the colour itself, which changes a little with every frame
+          notes.push(color ? 'read the picture' : 'the picture gave nothing')
+        } catch (e) {
           // a picture WebKit will not let us read: what is around it is the next best
+          notes.push(`picture unreadable (${e?.name}: ${e?.message})`)
         }
+      } else notes.push(why)
+      if (!color) {
+        color = backgroundAt(x, 1)
+        const stack = stackAt(x, 1).slice(0, 4).map(describe).join(' > ')
+        notes.push(`page background ${color ? `rgb(${color})` : 'see-through'} [${stack}]`)
       }
-      color ??= backgroundAt(x, 1)
-    } catch {
+    } catch (e) {
       color = null
+      notes.push(`failed (${e?.name}: ${e?.message})`)
     }
+    topNote = notes.join('; ').slice(0, 500)
     const near = color && lastTop && color.every((v, i) => Math.abs(v - lastTop[i]) <= TOP_NOISE)
     if (!near) lastTop = color
     return lastTop

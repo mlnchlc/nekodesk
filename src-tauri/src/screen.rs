@@ -79,6 +79,9 @@ pub struct Report {
     /// The colour at the top of the page, for the title bar above it.
     #[serde(default)]
     pub top: Option<[u8; 3]>,
+    /// How the page found `top`, for the log.
+    #[serde(default)]
+    pub top_note: String,
     /// Who is connected to the room.
     #[serde(default)]
     pub people: Vec<crate::room::Person>,
@@ -288,6 +291,7 @@ mod tests {
             host: false,
             muted: false,
             top: None,
+            top_note: String::new(),
             people: Vec::new(),
             files: None,
             current,
@@ -358,6 +362,7 @@ mod tests {
             host: false,
             muted: false,
             top: None,
+            top_note: String::new(),
             people: Vec::new(),
             files: None,
             current: Some(s(1280, 720, 30)),
