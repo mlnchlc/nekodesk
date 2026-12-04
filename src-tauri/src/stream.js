@@ -276,8 +276,17 @@
     return [m[1], m[2], m[3]].map((v) => Math.min(255, Math.max(0, Math.round(parseFloat(v) * scale))))
   }
 
+  // everything at a point, top first; or else the top one and its parents
+  function stackAt(x, y) {
+    const all = document.elementsFromPoint?.(x, y)
+    if (all?.length) return all
+    const list = []
+    for (let el = document.elementFromPoint(x, y); el; el = el.parentElement) list.push(el)
+    return list
+  }
+
   function backgroundAt(x, y) {
-    for (let el = document.elementFromPoint(x, y); el; el = el.parentElement) {
+    for (const el of stackAt(x, y)) {
       const color = parseColor(getComputedStyle(el).backgroundColor)
       if (color) return color
     }
@@ -343,11 +352,13 @@
     if (!(r.top <= 2 && r.left <= x && x <= r.right)) return false
     const picture = pictureRect(video)
     if (!picture || picture.top > 2) return false
-    // nothing of neko's own above it, such as a menu bar: what is at the top is the picture, or
-    // an overlay in the same box
-    const hit = document.elementFromPoint(x, 1)
-    const box = video.parentElement
-    return !hit || hit === video || !!box?.contains?.(hit) || !!hit.contains?.(video)
+    // nothing of neko's own that can be seen lies over it, such as a menu bar; neko's see-through
+    // layers for the mouse and keyboard do not count
+    for (const el of stackAt(x, 1)) {
+      if (el === video || el.contains?.(video)) return true
+      if (parseColor(getComputedStyle(el).backgroundColor)) return false
+    }
+    return true
   }
 
   function topColor() {
@@ -355,9 +366,15 @@
     try {
       const x = window.innerWidth / 2
       const video = mainVideo()
-      color = video && pictureAtTop(video, x) ? topOfVideo(video) : backgroundAt(x, 1)
+      if (video && pictureAtTop(video, x)) {
+        try {
+          color = topOfVideo(video)
+        } catch {
+          // a picture WebKit will not let us read: what is around it is the next best
+        }
+      }
+      color ??= backgroundAt(x, 1)
     } catch {
-      // a canvas WebKit will not let us read, for one
       color = null
     }
     const near = color && lastTop && color.every((v, i) => Math.abs(v - lastTop[i]) <= TOP_NOISE)

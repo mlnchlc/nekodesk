@@ -4,6 +4,8 @@ mod links;
 mod room;
 mod screen;
 mod server;
+#[cfg(target_os = "macos")]
+mod title_bar;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -1388,6 +1390,8 @@ pub fn run() {
         .setup(|app| {
             start(app.handle())?;
             watch_servers(app.handle());
+            #[cfg(target_os = "macos")]
+            title_bar::watch(app.handle(), WINDOW);
             let handle = app.handle().clone();
             app.deep_link()
                 .on_open_url(move |event| receive_links(&handle, event.urls()));
