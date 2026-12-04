@@ -9,19 +9,29 @@
 //    back, and links dragged onto the window
 //  - mute and picture in picture
 //  - tell the app the colour at the top of the page, which its title bar takes on
-// The app turns the first two on with __nekodesk.set(); until then they do nothing. Of what the
-// socket carries, only the session, control, screen and clipboard messages are read. Nothing is
-// sent to the remote desktop unless we have control: asking for it would notify whoever has it.
+//  - files: drop them from the Mac onto the remote screen, and list, save and upload the remote
+//    browser's downloads through neko's file transfer
+//  - tell the app who is in the room, and when something happens there that is worth a notification
+// The app turns pausing, statistics and saving new downloads on with __nekodesk.set(); until then
+// they do nothing. Of what the socket carries, only the session, control, screen, clipboard, chat and
+// file messages are read. Nothing is sent to the remote desktop unless we have control: asking for
+// it would notify whoever has it. Only Take Control in the app's Room menu asks.
 ;(() => {
   const PAUSE_AFTER = 10_000
   const LOST_AFTER = 90_000
   const RELOAD_MIN = 30_000
   const RELOAD_MAX = 300_000
   const RELOAD_KEY = 'nekodesk_reload'
+  // after sleep or a network change
+  const TICK = 5000
+  const SLEPT = 20_000
+  const QUICK_FOR = 120_000
+  const QUICK_LOST = 5000
   const CONTROL_KEY = 'nekodesk_control'
 
-  const settings = { pause: false, stats: false }
+  const settings = { pause: false, stats: false, fetch: false }
   let socket = null
+  let socketUrl = null // neko's websocket address, which its API sits next to
   let peer = null
   const peers = new Set() // not yet closed
 
@@ -50,6 +60,7 @@
   watch('WebSocket', (ws, [url]) => {
     if (!isNeko(url)) return
     socket = ws
+    socketUrl = new URL(url, location.href)
     ended = false
     // neko closes with 1000 only on purpose: disconnect, log out, kicked
     const close = ws.close
@@ -65,6 +76,7 @@
       // a new session: whether it may see the list, and who has control, is said again
       screen.current = screen.sizes = null
       setHost(false)
+      resetRoom()
     })
     ws.addEventListener('close', () => socket === ws && setHost(false))
     ws.addEventListener('close', () => {
@@ -145,10 +157,12 @@
     }
   }
 
+  const WANTED =
+    /"(system\/(init|admin)|control\/(host|request)|screen\/updated|clipboard\/updated|session\/(created|deleted|profile|state)|chat\/message|filetransfer\/update)"/
+
   function onMessage(data) {
     // most messages are neither, and are not parsed
-    if (typeof data !== 'string' || !/"(system\/(init|admin)|control\/host|screen\/updated|clipboard\/updated)"/.test(data))
-      return
+    if (typeof data !== 'string' || !WANTED.test(data)) return
     let msg
     try {
       msg = JSON.parse(data)
@@ -158,16 +172,28 @@
     const p = msg.payload ?? {}
     if (msg.event === 'system/init') {
       me = p.session_id ?? null
+      initRoom(p)
       setScreen(p.screen_size, screen.sizes)
       setHost(!!(me && p.control_host?.has_host && p.control_host.host_id === me))
       // only when nobody has control: asking while someone has it would notify them
       if (me && hadControl() && !p.control_host?.has_host && isOpen())
         socket.send(JSON.stringify({ event: 'control/request' }))
-    } else if (msg.event === 'control/host' && me) {
+    } else if (msg.event === 'control/host') {
+      hostChanged(p.has_host ? p.host_id : null)
+      if (!me) return
       // got it: remember; let it go ourselves: forget. Taken by someone else: still wanted next time.
       if (p.has_host && p.host_id === me) store(CONTROL_KEY, '1')
       else if (!p.has_host && p.id === me) store(CONTROL_KEY, null)
       setHost(!!(p.has_host && p.host_id === me))
+    } else if (msg.event === 'control/request') {
+      // sent only to whoever has control
+      if (host && p.id !== me) event('control-request', nameOf(p.id))
+    } else if (msg.event.startsWith('session/')) {
+      sessionChanged(msg.event, p)
+    } else if (msg.event === 'chat/message') {
+      if (p.id !== me && typeof p.content?.text === 'string') event('chat', nameOf(p.id), p.content.text)
+    } else if (msg.event === 'filetransfer/update') {
+      setFiles(p)
     } else if (msg.event === 'system/admin') {
       // sent to admins only
       setScreen(screen.current, Array.isArray(p.screen_sizes_list) ? p.screen_sizes_list : null)
@@ -208,7 +234,15 @@
     clearTimeout(reportTimer)
     reportTimer = setTimeout(() => {
       if (!invoke || !(me || screen.current)) return
-      const report = { ...screen, area: area(), host, muted: isMuted(), top: topColor() }
+      const report = {
+        ...screen,
+        area: area(),
+        host,
+        muted: isMuted(),
+        top: topColor(),
+        people: peopleList(),
+        files: filesReport(),
+      }
       const json = JSON.stringify(report)
       if (json === reported) return
       reported = json
@@ -281,16 +315,34 @@
     return commonColor(ctx.getImageData(0, 0, 32, 2).data)
   }
 
+  // where in the page the remote picture is, without the letterbox around it
+  function pictureRect(video) {
+    const r = video.getBoundingClientRect()
+    const { videoWidth: w, videoHeight: h } = video
+    if (!(w > 0 && h > 0 && r.width > 0 && r.height > 0)) return null
+    const fit = getComputedStyle(video).objectFit
+    if (fit === 'fill') return { left: r.left, top: r.top, width: r.width, height: r.height }
+    const scale = (fit === 'cover' ? Math.max : Math.min)(r.width / w, r.height / h)
+    const width = w * scale
+    const height = h * scale
+    return { left: r.left + (r.width - width) / 2, top: r.top + (r.height - height) / 2, width, height }
+  }
+
+  // the largest video: the remote screen
+  function mainVideo() {
+    const size = (v) => {
+      const r = v.getBoundingClientRect()
+      return r.width * r.height
+    }
+    return [...document.querySelectorAll('video')].sort((a, b) => size(b) - size(a))[0] ?? null
+  }
+
   // whether the remote picture itself, not a bar or a letterbox, reaches the top of the page
   function pictureAtTop(video, x) {
     const r = video.getBoundingClientRect()
-    if (!(video.videoWidth > 0 && r.width > 0 && r.top <= 2 && r.left <= x && x <= r.right)) return false
-    let top = r.top
-    if (!['fill', 'cover'].includes(getComputedStyle(video).objectFit)) {
-      const scale = Math.min(r.width / video.videoWidth, r.height / video.videoHeight)
-      top += (r.height - video.videoHeight * scale) / 2
-    }
-    if (top > 2) return false
+    if (!(r.top <= 2 && r.left <= x && x <= r.right)) return false
+    const picture = pictureRect(video)
+    if (!picture || picture.top > 2) return false
     // nothing of neko's own above it, such as a menu bar: what is at the top is the picture, or
     // an overlay in the same box
     const hit = document.elementFromPoint(x, 1)
@@ -302,12 +354,7 @@
     let color = null
     try {
       const x = window.innerWidth / 2
-      const videos = [...document.querySelectorAll('video')]
-      const size = (v) => {
-        const r = v.getBoundingClientRect()
-        return r.width * r.height
-      }
-      const video = videos.sort((a, b) => size(b) - size(a))[0]
+      const video = mainVideo()
       color = video && pictureAtTop(video, x) ? topOfVideo(video) : backgroundAt(x, 1)
     } catch {
       // a canvas WebKit will not let us read, for one
@@ -500,15 +547,17 @@
 
   let noticeEl = null
   let noticeTimer = 0
-  function notice(text) {
+  // ms 0: until the next notice
+  function notice(text, ms = 3000) {
     noticeEl?.remove()
     clearTimeout(noticeTimer)
     noticeEl = panel({ bottom: '24px', pointerEvents: 'none' })
     noticeEl.textContent = text
+    if (!ms) return
     noticeTimer = setTimeout(() => {
       noticeEl?.remove()
       noticeEl = null
-    }, 3000)
+    }, ms)
   }
 
   let addressEl = null
@@ -551,6 +600,298 @@
     } catch {}
   }
 
+  // ---- the room: who is here, and news for the app's notifications
+
+  const people = new Map() // session id → { name, admin, connected, watching }
+  let hostId = null
+  let roomKnown = false // after system/init: from then on, comings and goings are news
+
+  function resetRoom() {
+    people.clear()
+    hostId = null
+    roomKnown = false
+    files = lastFiles = null
+  }
+
+  const personFrom = (s, old = {}) => ({
+    name: typeof s?.profile?.name === 'string' ? s.profile.name : old.name ?? '',
+    admin: typeof s?.profile?.is_admin === 'boolean' ? s.profile.is_admin : !!old.admin,
+    connected: typeof s?.state?.is_connected === 'boolean' ? s.state.is_connected : !!old.connected,
+    watching: typeof s?.state?.is_watching === 'boolean' ? s.state.is_watching : !!old.watching,
+  })
+
+  const nameOf = (id) => people.get(id)?.name || 'Someone'
+
+  function initRoom(p) {
+    people.clear()
+    for (const [id, s] of Object.entries(p.sessions ?? {})) if (s && typeof s === 'object') people.set(id, personFrom(s))
+    hostId = p.control_host?.has_host ? p.control_host.host_id ?? null : null
+    roomKnown = true
+    // the file list may come first; what we may do with it depends on whether we are an admin
+    if (lastFiles) setFiles(lastFiles)
+  }
+
+  // someone came or went, if it is someone else and news
+  function arrived(id, before, after) {
+    if (!roomKnown || id === me || before === after) return
+    event(after ? 'joined' : 'left', nameOf(id))
+  }
+
+  function sessionChanged(name, p) {
+    const id = p.id
+    if (typeof id !== 'string') return
+    const old = people.get(id)
+    if (name === 'session/deleted') {
+      if (old) arrived(id, old.connected, false)
+      people.delete(id)
+    } else if (name === 'session/created') {
+      people.set(id, personFrom(p, old))
+      arrived(id, !!old?.connected, people.get(id).connected)
+    } else if (name === 'session/profile') {
+      // the profile's fields, next to the id
+      people.set(id, personFrom({ profile: p }, old))
+    } else if (name === 'session/state') {
+      people.set(id, personFrom({ state: p }, old))
+      arrived(id, !!old?.connected, people.get(id).connected)
+    } else return
+    reportScreen()
+  }
+
+  function hostChanged(id) {
+    const before = hostId
+    hostId = id ?? null
+    if (before && before === me && hostId && hostId !== me) event('control-taken', nameOf(hostId))
+    reportScreen()
+  }
+
+  // connected people for the Room menu: us, whoever has control, then by name
+  function peopleList() {
+    const rank = (p) => (p.me ? 0 : p.host ? 1 : 2)
+    return [...people.entries()]
+      .filter(([id, p]) => p.connected || id === me)
+      .map(([id, p]) => ({ name: p.name.slice(0, 200), me: id === me, host: id === hostId, watching: p.watching }))
+      .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name))
+      .slice(0, 30)
+  }
+
+  function event(kind, name, text = '') {
+    invoke?.('page_event', { event: { kind, name: String(name).slice(0, 200), text: String(text).slice(0, 1000) } }).catch(
+      () => {},
+    )
+  }
+
+  function control(take) {
+    if (!isOpen()) return false
+    return take ? !host && send('control/request') : host && send('control/release')
+  }
+
+  // ---- files
+
+  const PARTIAL = /\.(crdownload|part|download|tmp)$/i
+  const SEEN_KEY = 'nekodesk_files'
+  const MAX_FILES = 50
+  const FETCH_STEP = 1000
+
+  // neko's API address for `path`, next to its websocket, with the login token if the socket has one
+  function api(path, params = {}) {
+    if (!socketUrl) return null
+    const u = new URL(socketUrl.href)
+    u.protocol = u.protocol === 'wss:' ? 'https:' : u.protocol === 'ws:' ? 'http:' : u.protocol
+    u.pathname = u.pathname.replace(/\/ws$/, '/' + path)
+    const token = u.searchParams.get('token')
+    u.search = u.hash = ''
+    if (token) u.searchParams.set('token', token)
+    for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v)
+    return u.href
+  }
+
+  let files = null // { download, upload, list } while the server shares its downloads with us
+  let lastFiles = null // neko's last message about them
+  let recent = [] // names that appeared while this page was open, newest first
+  let fetchQueue = []
+  let fetchTimer = 0
+
+  const loadSeen = () => {
+    try {
+      const names = JSON.parse(sessionStorage.getItem(SEEN_KEY))
+      return Array.isArray(names) ? new Set(names) : null
+    } catch {
+      return null
+    }
+  }
+  const saveSeen = (names) => {
+    try {
+      sessionStorage.setItem(SEEN_KEY, JSON.stringify(names))
+    } catch {}
+  }
+
+  function setFiles(p) {
+    lastFiles = p
+    if (!p || !p.enabled) {
+      files = null
+      return reportScreen()
+    }
+    const admin = !!people.get(me)?.admin
+    const list = (Array.isArray(p.files) ? p.files : [])
+      .filter((f) => f?.type === 'file' && typeof f.name === 'string' && f.name && !PARTIAL.test(f.name))
+      .map((f) => ({ name: f.name, size: Math.max(0, Math.floor(+f.size || 0)) }))
+    const names = list.map((f) => f.name)
+    files = { download: !!(p.user_download || admin), upload: !!(p.user_upload || admin), list }
+    recent = recent.filter((n) => names.includes(n))
+    // the first list this tab sees is what was there already
+    const seen = loadSeen()
+    saveSeen(names)
+    if (seen) for (const name of names.filter((n) => !seen.has(n))) newFile(name)
+    reportScreen()
+  }
+
+  function newFile(name) {
+    recent = [name, ...recent.filter((n) => n !== name)]
+    if (!files?.download) return
+    if (settings.fetch) {
+      fetchQueue.push(name)
+      if (!fetchTimer) fetchNext()
+      return
+    }
+    notice(`${name} is ready in the remote Downloads`)
+    event('remote-file', name)
+  }
+
+  function fetchNext() {
+    const name = fetchQueue.shift()
+    fetchTimer = name === undefined ? 0 : setTimeout(fetchNext, FETCH_STEP)
+    if (name !== undefined) fetchFile(name)
+  }
+
+  // newest first, then as neko lists them
+  function filesReport() {
+    if (!files) return null
+    const rank = (f) => {
+      const i = recent.indexOf(f.name)
+      return i < 0 ? recent.length : i
+    }
+    const list = [...files.list].sort((a, b) => rank(a) - rank(b)).slice(0, MAX_FILES)
+    return { download: files.download, upload: files.upload, list }
+  }
+
+  // a download link in the page: the app saves it in the Mac's Downloads folder
+  function fetchFile(name) {
+    const href = files?.download && typeof name === 'string' && api('filetransfer', { filename: name })
+    if (!href) {
+      notice('This server does not let you save its downloads')
+      return false
+    }
+    const a = document.createElement('a')
+    a.href = href
+    a.download = name
+    a.style.display = 'none'
+    document.body?.append(a)
+    a.click()
+    a.remove()
+    return true
+  }
+
+  const count = (n) => (n === 1 ? '1 file' : `${n} files`)
+
+  // the HTTP status, or 0 when there was no answer
+  async function postFiles(path, list, fields = {}) {
+    const url = api(path)
+    if (!url) return 0
+    const form = new FormData()
+    for (const [k, v] of Object.entries(fields)) form.append(k, String(v))
+    for (const file of list) form.append('files', file, file.name)
+    try {
+      return (await fetch(url, { method: 'POST', body: form, credentials: 'same-origin' })).status
+    } catch {
+      return 0
+    }
+  }
+
+  function uploadFiles() {
+    if (!files?.upload) {
+      notice('This server does not take uploads')
+      return false
+    }
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.multiple = true
+    input.addEventListener('change', async () => {
+      const list = [...input.files]
+      if (!list.length) return
+      notice(`Uploading ${count(list.length)} to the remote Downloads…`, 0)
+      const status = await postFiles('filetransfer', list)
+      notice(
+        status >= 200 && status < 300
+          ? `Uploaded ${count(list.length)} to the remote Downloads`
+          : status === 403
+            ? 'This server does not let you upload'
+            : 'Could not upload the files',
+      )
+    })
+    input.click()
+    return true
+  }
+
+  // a point in the page, in remote screen pixels; null outside the picture
+  function remotePoint(x, y) {
+    const video = mainVideo()
+    const picture = video && pictureRect(video)
+    if (!picture) return null
+    const fx = (x - picture.left) / picture.width
+    const fy = (y - picture.top) / picture.height
+    if (!(fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1)) return null
+    const width = screen.current?.width || video.videoWidth
+    const height = screen.current?.height || video.videoHeight
+    return { x: Math.min(width - 1, Math.floor(fx * width)), y: Math.min(height - 1, Math.floor(fy * height)) }
+  }
+
+  // files from the Mac dropped on the remote screen land there, as if dropped on the remote
+  // desktop; anywhere else in neko's page they are left to neko
+  const fileDrag = (e) =>
+    !!socket && [...(e.dataTransfer?.types ?? [])].includes('Files') && !!remotePoint(e.clientX, e.clientY)
+
+  document.addEventListener(
+    'dragover',
+    (e) => {
+      if (!fileDrag(e)) return
+      e.preventDefault()
+      e.stopPropagation()
+      e.dataTransfer.dropEffect = 'copy'
+    },
+    true,
+  )
+  document.addEventListener(
+    'drop',
+    (e) => {
+      if (!fileDrag(e)) return
+      e.preventDefault()
+      e.stopPropagation()
+      dropFiles([...e.dataTransfer.files], remotePoint(e.clientX, e.clientY))
+    },
+    true,
+  )
+
+  async function dropFiles(list, at) {
+    if (!list.length || !at) return false
+    if (!host) {
+      notice('Take control to drop files on the remote screen')
+      return false
+    }
+    notice(`Dropping ${count(list.length)}…`, 0)
+    const status = await postFiles('room/upload/drop', list, at)
+    const ok = status >= 200 && status < 300
+    notice(
+      ok
+        ? `Dropped ${count(list.length)} on the remote screen`
+        : status === 403
+          ? 'Only whoever has control can drop files'
+          : status
+            ? 'This server does not take dropped files'
+            : 'Could not upload the files',
+    )
+    return ok
+  }
+
   // ---- sound and picture in picture
 
   const media = () => [...document.querySelectorAll('video, audio')]
@@ -580,6 +921,7 @@
   let ended = false // the connection was closed on purpose
   let lostAt = 0
   let checking = false
+  let quickUntil = 0
 
   const lastReload = () => {
     try {
@@ -589,17 +931,22 @@
     }
   }
 
+  // after the Mac sleeps or its network comes back, a lost connection is given up on sooner
+  const quick = () => Date.now() < quickUntil
+
   async function recover() {
-    const lost = () => lived && !ended && lostAt && !isOpen() && Date.now() - lostAt >= LOST_AFTER
+    const lost = () =>
+      lived && !ended && lostAt && !isOpen() && Date.now() - lostAt >= (quick() ? QUICK_LOST : LOST_AFTER)
     if (checking || !lost()) return
     const { at = 0, wait = 0 } = lastReload()
     const since = Date.now() - at
-    if (since < wait) return
+    if (since < wait && !quick()) return
     checking = true
     try {
       // not while the server is down: the reload would end on an error page
       const res = await fetch(location.href, { cache: 'no-store', signal: AbortSignal.timeout(5000) })
       if (!res.ok || !lost()) return
+      quickUntil = 0
       const next = since > 2 * RELOAD_MAX ? RELOAD_MIN : Math.min(Math.max(wait * 2, RELOAD_MIN), RELOAD_MAX)
       sessionStorage.setItem(RELOAD_KEY, JSON.stringify({ at: Date.now(), wait: next }))
       location.reload()
@@ -609,8 +956,23 @@
     }
   }
 
+  function woke() {
+    quickUntil = Date.now() + QUICK_FOR
+    recover()
+  }
+
+  // timers stop while the Mac sleeps, so a long gap between ticks means it slept
+  let tickAt = Date.now()
+  setInterval(() => {
+    const now = Date.now()
+    const slept = now - tickAt > SLEPT
+    tickAt = now
+    if (slept) woke()
+    else if (quick()) recover()
+  }, TICK)
+
   setInterval(recover, 15_000)
-  window.addEventListener('online', recover)
+  window.addEventListener('online', woke)
   document.addEventListener('visibilitychange', () => document.hidden || recover())
 
   // ---- statistics
@@ -685,8 +1047,9 @@
 
   Object.defineProperty(window, '__nekodesk', {
     value: Object.freeze({
-      set({ pause, stats }) {
+      set({ pause, stats, fetch }) {
         settings.pause = !!pause
+        settings.fetch = !!fetch
         updatePause()
         if (settings.stats === !!stats) return
         settings.stats = !!stats
@@ -704,6 +1067,9 @@
         return isMuted()
       },
       pip,
+      fetchFile,
+      uploadFiles,
+      control,
       screen(width, height, rate) {
         if (!isOpen()) return false
         socket.send(JSON.stringify({ event: 'screen/set', payload: { width, height, rate } }))

@@ -11,6 +11,7 @@ fn main() {
             "clipboard_read",
             "clipboard_write",
             "page_state",
+            "page_event",
         ]),
     );
     tauri_build::try_build(attributes).expect("failed to run tauri-build");

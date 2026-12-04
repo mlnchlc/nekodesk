@@ -79,6 +79,12 @@ pub struct Report {
     /// The colour at the top of the page, for the title bar above it.
     #[serde(default)]
     pub top: Option<[u8; 3]>,
+    /// Who is connected to the room.
+    #[serde(default)]
+    pub people: Vec<crate::room::Person>,
+    /// The remote browser's downloads, when the server shares them.
+    #[serde(default)]
+    pub files: Option<crate::room::Files>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -282,6 +288,8 @@ mod tests {
             host: false,
             muted: false,
             top: None,
+            people: Vec::new(),
+            files: None,
             current,
             sizes: Some(sizes.to_vec()),
             area: Some(Area {
@@ -350,6 +358,8 @@ mod tests {
             host: false,
             muted: false,
             top: None,
+            people: Vec::new(),
+            files: None,
             current: Some(s(1280, 720, 30)),
             sizes: None,
             area: Some(Area {
@@ -458,6 +468,24 @@ mod tests {
         assert_eq!(r.top, Some([1, 2, 3]));
         let bad = r#"{"current":null,"sizes":null,"area":null,"top":[1,2,300]}"#;
         assert!(serde_json::from_str::<Report>(bad).is_err());
+    }
+
+    #[test]
+    fn reports_carry_people_and_files() {
+        let r: Report = serde_json::from_str(
+            r#"{"current":null,"sizes":null,"area":null,
+                "people":[{"name":"Ann","me":true,"host":true,"watching":true},{"name":"Bo"}],
+                "files":{"download":true,"upload":false,"list":[{"name":"a.pdf","size":12}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(r.people.len(), 2);
+        assert!(r.people[0].me && !r.people[1].watching);
+        let files = r.files.unwrap();
+        assert!(files.download && !files.upload);
+        assert_eq!((files.list[0].name.as_str(), files.list[0].size), ("a.pdf", 12));
+
+        let r: Report = serde_json::from_str(r#"{"current":null,"sizes":null,"area":null,"files":null}"#).unwrap();
+        assert!(r.people.is_empty() && r.files.is_none());
     }
 
     #[test]

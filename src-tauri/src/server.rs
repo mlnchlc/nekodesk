@@ -66,6 +66,14 @@ pub struct Config {
     pub pause_when_hidden: bool,
     /// Keep the window above other windows.
     pub float_on_top: bool,
+    /// Bring files the remote browser downloads onto this Mac as they appear.
+    pub fetch_remote_downloads: bool,
+    /// Notifications while the window is in the background: chat messages,
+    pub notify_chat: bool,
+    /// control taken from us or asked for,
+    pub notify_control: bool,
+    /// and people joining or leaving.
+    pub notify_people: bool,
     /// The single server of version 0.1; moved into `servers` on load.
     #[serde(skip_serializing)]
     server: Option<String>,
@@ -78,6 +86,10 @@ impl Default for Config {
             current: None,
             pause_when_hidden: true,
             float_on_top: false,
+            fetch_remote_downloads: false,
+            notify_chat: true,
+            notify_control: true,
+            notify_people: false,
             server: None,
         }
     }
@@ -321,6 +333,10 @@ mod tests {
             current: Some("https://neko.example/".into()),
             pause_when_hidden: false,
             float_on_top: true,
+            fetch_remote_downloads: true,
+            notify_chat: false,
+            notify_control: false,
+            notify_people: true,
             server: None,
         }
     }
@@ -357,6 +373,9 @@ mod tests {
         let mut config = load(&path);
         assert!(config.pause_when_hidden);
         assert!(!config.float_on_top);
+        // settings added later take their defaults in older files
+        assert!(!config.fetch_remote_downloads && !config.notify_people);
+        assert!(config.notify_chat && config.notify_control);
         let moved = config.migrate();
         assert_eq!(
             moved,

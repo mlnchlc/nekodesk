@@ -1,14 +1,15 @@
 mod clipboard;
 mod keychain;
 mod links;
+mod room;
 mod screen;
 mod server;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         mpsc, Mutex,
     },
     thread,
@@ -43,6 +44,8 @@ const STREAM_SCRIPT: &str = include_str!("stream.js");
 const LOGIN_SCRIPT: &str = include_str!("login.js");
 /// Shown until a page has drawn itself, so that the window does not flash white.
 const BACKGROUND: Color = Color(31, 32, 35, 255);
+/// How often saved servers are checked for the Servers menu.
+const STATUS_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(crate) struct AppState {
@@ -64,6 +67,12 @@ pub(crate) struct AppState {
     last_download: Mutex<Option<PathBuf>>,
     /// The size of the display the window is on, in points, as the Resolution menu last used it.
     display: Mutex<Option<(f64, f64)>>,
+    /// Chat messages that came while the window was in the background, on the Dock icon.
+    unread: AtomicI64,
+    /// Whether each saved server answered when last checked, by `url`.
+    online: Mutex<HashMap<String, bool>>,
+    /// Wakes the server check early, after a server is added or changed.
+    check_now: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -78,6 +87,10 @@ struct Page {
     muted: bool,
     /// The colour at the top of the page.
     top: Option<[u8; 3]>,
+    /// Who is connected to the room.
+    people: Vec<room::Person>,
+    /// The remote browser's downloads, when the server shares them.
+    files: Option<room::Files>,
 }
 
 impl AppState {
@@ -127,6 +140,8 @@ struct ServerView {
     name: String,
     username: String,
     has_password: bool,
+    /// None until checked.
+    reachable: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -138,6 +153,7 @@ struct ServerList {
 #[tauri::command]
 fn list_servers(state: State<'_, AppState>) -> ServerList {
     let config = state.config.lock().unwrap();
+    let online = state.online.lock().unwrap();
     ServerList {
         servers: config
             .servers
@@ -148,6 +164,7 @@ fn list_servers(state: State<'_, AppState>) -> ServerList {
                 name: s.name.clone(),
                 username: s.username.clone(),
                 has_password: s.has_password,
+                reachable: online.get(&s.url).copied(),
             })
             .collect(),
         current: config.current.clone(),
@@ -235,6 +252,7 @@ fn save_server(
     })
     .map_err(ConnectError::failed)?;
     refresh_servers_menu(&app);
+    check_servers_soon(&app);
     Ok(key)
 }
 
@@ -314,7 +332,7 @@ fn page_state(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
-    report: screen::Report,
+    mut report: screen::Report,
 ) -> Result<(), String> {
     clipboard::check_origin(&window, &state)?;
     let page = Page {
@@ -323,6 +341,8 @@ fn page_state(
         host: report.host,
         muted: report.muted,
         top: report.top,
+        people: room::tidy_people(std::mem::take(&mut report.people)),
+        files: report.files.take().map(room::Files::tidy),
         screen: screen::choose(report),
     };
     let old = std::mem::replace(&mut *state.page.lock().unwrap(), page.clone());
@@ -336,14 +356,67 @@ fn page_state(
     if (old.live, old.host, old.muted) != (page.live, page.host, page.muted) {
         refresh_page_items(&app);
     }
+    if (old.live, old.host, &old.people) != (page.live, page.host, &page.people) {
+        refresh_room_menu(&app);
+    }
+    if old.files != page.files {
+        refresh_files_menu(&app);
+    }
     if !old.live {
         send_links(&app);
     }
     Ok(())
 }
 
-/// Lets pages on the server's origin use the clipboard, get the saved login and report the screen
-/// size, and nothing else.
+/// Something happened in the room. While the window is in the background, a notification says so,
+/// if its setting is on; chat also counts on the Dock icon.
+#[tauri::command]
+fn page_event(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    event: room::Event,
+) -> Result<(), String> {
+    clipboard::check_origin(&window, &state)?;
+    let on = {
+        let config = state.config.lock().unwrap();
+        match event.setting() {
+            room::Setting::Chat => config.notify_chat,
+            room::Setting::Control => config.notify_control,
+            room::Setting::People => config.notify_people,
+            room::Setting::Always => true,
+        }
+    };
+    if !on || window.is_focused().unwrap_or(false) {
+        return Ok(());
+    }
+    if event.kind == room::Kind::Chat {
+        let unread = state.unread.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = window.set_badge_count(Some(unread));
+    }
+    let (title, body) = event.notification();
+    notify(&app, &title, &body);
+    Ok(())
+}
+
+fn notify(app: &AppHandle, title: &str, body: &str) {
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        eprintln!("could not show a notification: {e}");
+    }
+}
+
+/// The window is looked at again, or the page changed: nothing is unread.
+fn clear_unread(app: &AppHandle) {
+    if app.state::<AppState>().unread.swap(0, Ordering::Relaxed) == 0 {
+        return;
+    }
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        let _ = window.set_badge_count(None);
+    }
+}
+
+/// Lets pages on the server's origin use the clipboard, get the saved login and report what they
+/// show and what happens, and nothing else.
 fn grant_server_commands(app: &AppHandle, state: &AppState, url: &Url) -> tauri::Result<()> {
     // Tauri's URL patterns cannot express IPv6 addresses: connect without the clipboard bridge
     if matches!(url.host(), Some(url::Host::Ipv6(_))) {
@@ -362,7 +435,8 @@ fn grant_server_commands(app: &AppHandle, state: &AppState, url: &Url) -> tauri:
             .permission("allow-clipboard-read")
             .permission("allow-clipboard-write")
             .permission("allow-saved-login")
-            .permission("allow-page-state"),
+            .permission("allow-page-state")
+            .permission("allow-page-event"),
     )?;
     granted.insert(origin);
     Ok(())
@@ -384,10 +458,12 @@ fn apply_settings(window: &WebviewWindow) {
     if !window.url().is_ok_and(|page| state.is_server(&page)) {
         return;
     }
+    let config = state.config.lock().unwrap().clone();
     let _ = window.eval(format!(
-        "window.__nekodesk?.set({{ pause: {}, stats: {} }})",
-        state.config.lock().unwrap().pause_when_hidden,
+        "window.__nekodesk?.set({{ pause: {}, stats: {}, fetch: {} }})",
+        config.pause_when_hidden,
         state.show_stats.load(Ordering::Relaxed),
+        config.fetch_remote_downloads,
     ));
 }
 
@@ -459,6 +535,8 @@ fn start(app: &AppHandle) -> tauri::Result<()> {
     items.pause.set_checked(config.pause_when_hidden)?;
     items.float.set_checked(config.float_on_top)?;
     refresh_servers_menu(app);
+    refresh_room_menu(app);
+    refresh_files_menu(app);
 
     match config.current() {
         Some(server) => open_server(app, server, true),
@@ -530,6 +608,9 @@ fn build_window(app: &AppHandle, url: WebviewUrl, title: &str) -> tauri::Result<
                 let _ = window.set_background_color(Some(title_bar_color(&window, local)));
                 refresh_resolution_menu(window.app_handle());
                 refresh_page_items(window.app_handle());
+                refresh_room_menu(window.app_handle());
+                refresh_files_menu(window.app_handle());
+                clear_unread(window.app_handle());
             }
             PageLoadEvent::Finished => apply_settings(&window),
         })
@@ -591,6 +672,8 @@ fn free_path(dir: PathBuf, name: PathBuf) -> PathBuf {
 struct MenuItems {
     servers: Submenu<tauri::Wry>,
     resolution: Submenu<tauri::Wry>,
+    room: Submenu<tauri::Wry>,
+    remote_files: Submenu<tauri::Wry>,
     pause: CheckMenuItem<tauri::Wry>,
     stats: CheckMenuItem<tauri::Wry>,
     mute: CheckMenuItem<tauri::Wry>,
@@ -609,10 +692,15 @@ fn refresh_servers_menu(app: &AppHandle) {
             menu.remove(&item)?;
         }
         let config = app.state::<AppState>().config.lock().unwrap().clone();
+        let online = app.state::<AppState>().online.lock().unwrap().clone();
         for server in &config.servers {
             let on = config.current.as_deref() == Some(server.url.as_str());
             let id = format!("server:{}", server.url);
-            menu.append(&CheckMenuItem::with_id(app, id, server.label(), true, on, None::<&str>)?)?;
+            let mut label = server.label();
+            if online.get(&server.url) == Some(&false) {
+                label += " — not reachable";
+            }
+            menu.append(&CheckMenuItem::with_id(app, id, label, true, on, None::<&str>)?)?;
         }
         if !config.servers.is_empty() {
             menu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -626,8 +714,57 @@ fn refresh_servers_menu(app: &AppHandle) {
     }
 }
 
-/// Fit Window and Highest Quality, then every size neko offers with the current one ticked. Only
-/// admins get the list; anyone else sees the current size, greyed out.
+/// Checks every saved server in the background, now and then, for the Servers menu and the list.
+fn watch_servers(app: &AppHandle) {
+    let (now, asked) = mpsc::channel();
+    *app.state::<AppState>().check_now.lock().unwrap() = Some(now);
+    let app = app.clone();
+    thread::spawn(move || loop {
+        check_servers(&app);
+        if let Err(mpsc::RecvTimeoutError::Disconnected) = asked.recv_timeout(STATUS_EVERY) {
+            return;
+        }
+        while asked.try_recv().is_ok() {}
+    });
+}
+
+fn check_servers(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let servers: Vec<(String, Url)> = {
+        let config = state.config.lock().unwrap();
+        config
+            .servers
+            .iter()
+            .filter_map(|s| Some((s.url.clone(), s.url()?)))
+            .collect()
+    };
+    // side by side, so that one slow server does not hold up the others
+    let checks: Vec<_> = servers
+        .into_iter()
+        .map(|(key, url)| (key, thread::spawn(move || server::reachable(&url, CONNECT_TIMEOUT))))
+        .collect();
+    let online: HashMap<String, bool> = checks
+        .into_iter()
+        .map(|(key, check)| (key, check.join().unwrap_or(false)))
+        .collect();
+    let changed = {
+        let mut known = state.online.lock().unwrap();
+        let changed = *known != online;
+        *known = online;
+        changed
+    };
+    if changed {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || refresh_servers_menu(&handle));
+    }
+}
+
+fn check_servers_soon(app: &AppHandle) {
+    if let Some(now) = app.state::<AppState>().check_now.lock().unwrap().as_ref() {
+        let _ = now.send(());
+    }
+}
+
 /// The display the window is on, in points.
 fn display_size(app: &AppHandle) -> Option<(f64, f64)> {
     let monitor = app.get_webview_window(WINDOW)?.current_monitor().ok()??;
@@ -653,6 +790,8 @@ fn title_bar_color(window: &WebviewWindow, local: bool) -> Color {
     }
 }
 
+/// Fit Window and Highest Quality, then every size neko offers with the current one ticked. Only
+/// admins get the list; anyone else sees the current size, greyed out.
 fn refresh_resolution_menu(app: &AppHandle) {
     let fill = || -> tauri::Result<()> {
         let menu = &app.state::<MenuItems>().resolution;
@@ -708,6 +847,90 @@ fn refresh_resolution_menu(app: &AppHandle) {
     }
 }
 
+/// Who is in the room, Take and Release Control, and which notifications to show.
+fn refresh_room_menu(app: &AppHandle) {
+    let fill = || -> tauri::Result<()> {
+        let menu = &app.state::<MenuItems>().room;
+        for item in menu.items()? {
+            menu.remove(&item)?;
+        }
+        let state = app.state::<AppState>();
+        let page = state.page.lock().unwrap().clone();
+        let config = state.config.lock().unwrap().clone();
+        let note = |text: &str| MenuItem::new(app, text, false, None::<&str>);
+        let check = |id: &str, text: &str, on: bool| CheckMenuItem::with_id(app, id, text, true, on, None::<&str>);
+        if !page.live {
+            menu.append(&note("Not connected")?)?;
+        } else if page.people.is_empty() {
+            menu.append(&note("neko does not list who is here")?)?;
+        }
+        for person in page.people.iter().filter(|_| page.live) {
+            menu.append(&note(&room::person_label(person))?)?;
+        }
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+        // asking while someone has it notifies them, as in neko
+        let someone_else = page.people.iter().any(|p| p.host && !p.me);
+        let take = if someone_else { "Request Control" } else { "Take Control" };
+        let can_take = page.live && !page.host;
+        menu.append(&MenuItem::with_id(app, "take-control", take, can_take, None::<&str>)?)?;
+        let can_release = page.live && page.host;
+        menu.append(&MenuItem::with_id(app, "release-control", "Release Control", can_release, None::<&str>)?)?;
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+        menu.append(&note("Notify while nekodesk is in the background:")?)?;
+        menu.append(&check("notify-chat", "Chat Messages", config.notify_chat)?)?;
+        menu.append(&check("notify-control", "Control Taken or Requested", config.notify_control)?)?;
+        menu.append(&check("notify-people", "People Joining or Leaving", config.notify_people)?)
+    };
+    if let Err(e) = fill() {
+        eprintln!("could not update the Room menu: {e}");
+    }
+}
+
+/// The files the remote browser has downloaded, to save on this Mac, and the ways to send files.
+fn refresh_files_menu(app: &AppHandle) {
+    let fill = || -> tauri::Result<()> {
+        let menu = &app.state::<MenuItems>().remote_files;
+        for item in menu.items()? {
+            menu.remove(&item)?;
+        }
+        let state = app.state::<AppState>();
+        let page = state.page.lock().unwrap().clone();
+        let fetch_new = state.config.lock().unwrap().fetch_remote_downloads;
+        let note = |text: &str| MenuItem::new(app, text, false, None::<&str>);
+        let files = page.files.as_ref();
+        match files {
+            _ if !page.live => menu.append(&note("Not connected")?)?,
+            None => menu.append(&note("This server does not share them")?)?,
+            Some(f) if !f.download => menu.append(&note("This server does not let you save them")?)?,
+            Some(f) if f.list.is_empty() => menu.append(&note("None yet")?)?,
+            Some(f) => {
+                menu.append(&note("Save to This Mac:")?)?;
+                for (n, file) in f.list.iter().enumerate() {
+                    let label = format!(
+                        "{} — {}",
+                        room::clean(&file.name, 60),
+                        room::size_label(file.size)
+                    );
+                    let id = format!("remote-file:{n}");
+                    menu.append(&MenuItem::with_id(app, id, label, true, None::<&str>)?)?;
+                }
+            }
+        }
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+        let text = "Save New Remote Downloads Automatically";
+        menu.append(&CheckMenuItem::with_id(app, "fetch-new", text, true, fetch_new, None::<&str>)?)?;
+        let can_upload = page.live && files.is_some_and(|f| f.upload);
+        let upload = "Upload Files to Remote Downloads…";
+        menu.append(&MenuItem::with_id(app, "upload-remote", upload, can_upload, None::<&str>)?)?;
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+        let show = "Show Downloads in Finder";
+        menu.append(&MenuItem::with_id(app, "downloads", show, true, None::<&str>)?)
+    };
+    if let Err(e) = fill() {
+        eprintln!("could not update the Remote Downloads menu: {e}");
+    }
+}
+
 /// Browser menu items that press keys in the remote browser: (action, title, Mac shortcut). A
 /// `None` marks a separator. The keys themselves are in stream.js.
 const BROWSER_ACTIONS: [Option<(&str, &str, Option<&str>)>; 15] = [
@@ -749,7 +972,8 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let browser = Submenu::with_id(app, "browser", "Browser", true)?;
     let address = item("open-address", "Open Address…", Some("CmdOrCtrl+Shift+L"))?;
     let on_mac = item("open-on-mac", "Open Remote Page on This Mac", None)?;
-    let downloads = MenuItem::with_id(app, "downloads", "Show Downloads in Finder", true, None::<&str>)?;
+    let remote_files = Submenu::with_id(app, "remote-files", "Remote Downloads", true)?;
+    let room = Submenu::with_id(app, "room", "Room", true)?;
     browser.append(&address)?;
     browser.append(&sep()?)?;
     let mut needs_control = vec![on_mac.clone()];
@@ -765,11 +989,13 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     }
     browser.append(&sep()?)?;
     browser.append(&on_mac)?;
-    browser.append(&downloads)?;
+    browser.append(&remote_files)?;
 
     app.manage(MenuItems {
         servers: servers.clone(),
         resolution: resolution.clone(),
+        room: room.clone(),
+        remote_files: remote_files.clone(),
         pause: pause.clone(),
         stats: stats.clone(),
         mute: mute.clone(),
@@ -825,6 +1051,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
                 ],
             )?,
             &browser,
+            &room,
             &servers,
             &Submenu::with_items(
                 app,
@@ -917,9 +1144,7 @@ fn download_finished(app: &AppHandle, path: Option<PathBuf>, success: bool) {
         *app.state::<AppState>().last_download.lock().unwrap() = path;
     }
     let title = if success { "Downloaded" } else { "Download failed" };
-    if let Err(e) = app.notification().builder().title(title).body(name).show() {
-        eprintln!("could not show a notification: {e}");
-    }
+    notify(app, title, &name);
 }
 
 /// The last download selected in Finder, or else the Downloads folder.
@@ -1072,6 +1297,41 @@ fn on_menu(app: &AppHandle, id: &str) {
                 eprintln!("could not resize the window: {e}");
             }
         }
+        _ if id.starts_with("remote-file:") => {
+            let n = id["remote-file:".len()..].parse::<usize>().ok();
+            let name = n.and_then(|n| {
+                let page = state.page.lock().unwrap();
+                Some(page.files.as_ref()?.list.get(n)?.name.clone())
+            });
+            if let Some(name) = name {
+                let text = serde_json::to_string(&name).expect("a string serializes");
+                on_page(app, &format!("window.__nekodesk?.fetchFile({text})"));
+            }
+        }
+        "upload-remote" => on_page(app, "window.__nekodesk?.uploadFiles()"),
+        "take-control" => on_page(app, "window.__nekodesk?.control(true)"),
+        "release-control" => on_page(app, "window.__nekodesk?.control(false)"),
+        "fetch-new" => {
+            if let Err(e) = update(app, |c| c.fetch_remote_downloads = !c.fetch_remote_downloads) {
+                eprintln!("{e}");
+            }
+            apply_settings(&window);
+            refresh_files_menu(app);
+        }
+        "notify-chat" | "notify-control" | "notify-people" => {
+            let result = update(app, |c| {
+                let setting = match id {
+                    "notify-chat" => &mut c.notify_chat,
+                    "notify-control" => &mut c.notify_control,
+                    _ => &mut c.notify_people,
+                };
+                *setting = !*setting;
+            });
+            if let Err(e) = result {
+                eprintln!("{e}");
+            }
+            refresh_room_menu(app);
+        }
         "stats" => {
             let on = items.stats.is_checked().unwrap_or(false);
             state.show_stats.store(on, Ordering::Relaxed);
@@ -1101,6 +1361,7 @@ pub fn run() {
                 api.prevent_close();
                 quit(window.app_handle());
             }
+            WindowEvent::Focused(true) => clear_unread(window.app_handle()),
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 display_changed(window.app_handle())
             }
@@ -1122,9 +1383,11 @@ pub fn run() {
             clipboard::clipboard_read,
             clipboard::clipboard_write,
             page_state,
+            page_event,
         ])
         .setup(|app| {
             start(app.handle())?;
+            watch_servers(app.handle());
             let handle = app.handle().clone();
             app.deep_link()
                 .on_open_url(move |event| receive_links(&handle, event.urls()));

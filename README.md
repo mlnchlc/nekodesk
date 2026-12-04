@@ -25,10 +25,18 @@ is bundled.
   back to your own browser.
 - **Mute, Picture in Picture and Float on Top**, and a window that resizes to show the remote screen one pixel per
   point.
-- **Download notifications** for files from neko's file transfer, with **Show Downloads in Finder**.
+- **Files both ways:** drop files from Finder onto the remote screen, where web pages can take them as if dropped
+  there. Save what the remote browser downloads onto your Mac from **Browser → Remote Downloads**, or have new ones
+  arrive by themselves, and upload files into the remote Downloads folder. Needs neko's file transfer on the server.
+- **Room awareness:** the **Room** menu shows who is watching and who has control, with Take, Request and Release
+  Control. While nekodesk is in the background, Mac notifications tell you about chat messages, control taken or
+  asked for, and (if you turn it on) people joining or leaving; unread chat shows on the Dock icon.
+- **Download notifications** for files saved to your Mac, with **Show Downloads in Finder**.
 - **Clipboard sync** in both directions, including on plain-http servers.
-- **Tells you when the server is down**, with retry, instead of a blank window.
-- **Reconnects after sleep or a long network drop**, when neko itself has stopped trying.
+- **Tells you when the server is down**, and tries again every 10 seconds, instead of a blank window. The **Servers**
+  menu marks servers that don't answer.
+- **Reconnects after sleep or a network change** within seconds, and after a long drop when neko itself has stopped
+  trying.
 - **Pauses the video, not the audio, while out of sight**, to save power.
 - **Disconnects cleanly when you quit** (Cmd+Q or closing the window), so the server stops streaming and frees
   control at once rather than waiting a few seconds for you to come back.
@@ -100,7 +108,13 @@ The app is signed ad hoc and not notarised, so on a Mac other than the one that 
 | Mute, or watch in picture in picture | **View → Mute**, **View → Picture in Picture** |
 | Keep the window above others | **Window → Float on Top** |
 | Size the window to the remote screen | **Window → Fit Window to Remote Screen** |
-| Find downloaded files | **Browser → Show Downloads in Finder** |
+| Send files to a remote web page | Take control, then drag them from Finder onto the remote screen |
+| Save a file the remote browser downloaded | **Browser → Remote Downloads**, then the file |
+| Save new remote downloads as they finish | **Browser → Remote Downloads → Save New Remote Downloads Automatically** |
+| Put files in the remote Downloads folder | **Browser → Remote Downloads → Upload Files to Remote Downloads…** |
+| Find downloaded files | **Browser → Remote Downloads → Show Downloads in Finder** |
+| See who is watching, take or release control | **Room** menu |
+| Choose which notifications you get | **Room** menu, under "Notify while nekodesk is in the background" |
 
 Downloads go to your Downloads folder. Links that open a new window use your default browser.
 
@@ -158,6 +172,12 @@ Only connect to servers you trust. A neko page in nekodesk gets a little more ac
   addresses are opened, and only while you have control.
 - **Any app or web page can send a `nekodesk://` link**, which can only open an http or https page in a new remote
   tab. Browsers ask before opening it.
+- **Remote downloads saved automatically** go into your Downloads folder like any download. Leave **Save New Remote
+  Downloads Automatically** off for servers you share with people you don't trust.
+- **Names and chat messages** from other people in the room appear in notifications and the Room menu, cut to one
+  short line.
+- **The Servers menu checks your saved servers** every 30 seconds, with a plain connection to each address and
+  nothing sent.
 - **Addresses with `?usr=…&pwd=…`**, typed in or saved by version 0.1, have the password moved into the Keychain
   and taken out of the address. The server list in
   `~/Library/Application Support/io.github.nekodesk.client/config.json` holds no passwords.
@@ -173,8 +193,13 @@ issue.
 - Clipboard sync needs the exact address you entered. It stops after a redirect to another one (such as http to
   https), and doesn't work with a bare IPv6 address.
 - The video pause, automatic login, keeping control, the Resolution menu and the Browser menu need a neko v3 server.
-- Files the remote browser downloads stay on the remote machine. They reach your Mac only through neko's file
-  transfer, if the server has it on.
+- **Remote Downloads** need neko's file transfer on the server (`NEKO_FILETRANSFER_ENABLED=true`). Anyone but an
+  admin also needs it to allow downloads or uploads. Only files directly in the remote Downloads folder are listed, at
+  most 50.
+- Dropping files on the remote screen needs control, and neko's upload drop on the server. Files dropped on neko's
+  own panels are left to neko.
+- Notifications come only while nekodesk is in the background. Chat needs neko's chat plugin, and who is in the room
+  needs a neko v3 server.
 - **Open Remote Page on This Mac** relies on neko sending back the remote clipboard; if it doesn't arrive within
   2 seconds, nekodesk says so.
 - **Picture in Picture** from the menu may be refused by macOS; neko's own picture-in-picture button then works.

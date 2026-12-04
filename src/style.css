@@ -61,3 +61,4 @@ button.danger { margin-left: auto; color: var(--error); }
 #list li div { flex: 1; min-width: 0; }
 #list strong, #list span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #list span { color: var(--muted); font-size: 12px; }
+#list span.reach { color: var(--error); }

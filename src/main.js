@@ -4,10 +4,13 @@ const views = ['connecting', 'servers', 'edit', 'unreachable']
 const show = (view) => views.forEach((v) => ($(v).hidden = v !== view))
 const message = (e) => e?.message ?? String(e)
 const hostOf = (url) => new URL(url).host
+const RETRY_EVERY = 10_000
+const STATUS_EVERY = 15_000
 
 let list = { servers: [], current: null }
 let editing = null // the server being edited; null when adding
 let target = null // the address being opened
+let retryTimer = 0
 
 const refresh = async () => (list = await invoke('list_servers'))
 
@@ -27,7 +30,12 @@ function showServers(error = '') {
     const sub = document.createElement('span')
     const login = s.username ? ` · ${s.username}${s.has_password ? ', password in Keychain' : ''}` : ''
     sub.textContent = s.url.replace(/^https?:\/\//, '') + login
-    info.append(title, sub)
+    const reach = document.createElement('span')
+    reach.className = 'reach'
+    reach.dataset.url = s.url
+    reach.textContent = 'Not reachable'
+    reach.hidden = s.reachable !== false
+    info.append(title, sub, reach)
     const open = document.createElement('button')
     open.type = 'button'
     open.textContent = 'Open'
@@ -78,7 +86,34 @@ function unreachable(host) {
   $('host').textContent = host
   show('unreachable')
   $('retry').focus()
+  clearInterval(retryTimer)
+  retryTimer = setInterval(retryQuietly, RETRY_EVERY)
 }
+
+// in the background: the window moves on once the server answers
+async function retryQuietly() {
+  if ($('unreachable').hidden) return clearInterval(retryTimer)
+  try {
+    await invoke('connect', { url: target, force: false })
+  } catch (e) {
+    if (e?.kind !== 'unreachable') clearInterval(retryTimer)
+  }
+}
+
+window.addEventListener('online', () => $('unreachable').hidden || retryQuietly())
+
+// what the app found when it last checked the servers
+setInterval(async () => {
+  if ($('servers').hidden) return
+  try {
+    await refresh()
+  } catch {
+    return
+  }
+  for (const el of document.querySelectorAll('.reach')) {
+    el.hidden = list.servers.find((s) => s.url === el.dataset.url)?.reachable !== false
+  }
+}, STATUS_EVERY)
 
 $('edit').addEventListener('submit', async (e) => {
   e.preventDefault()
